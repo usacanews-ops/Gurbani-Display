@@ -2,115 +2,102 @@ package com.livegurbanitv.gurbanidisplay.pdf
 
 import com.livegurbanitv.gurbanidisplay.model.PdfIndexedLine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
-import kotlin.math.ln
-import kotlin.math.sqrt
 
 class OfflinePdfAiEngine {
 
-    private val indexedLines = mutableListOf<PdfIndexedLine>()
-    private val idfWeights = mutableMapOf<String, Double>()
+    private val indexedLines = ArrayList<PdfIndexedLine>(16384)
+    private val invertedIndex = HashMap<String, MutableList<Int>>(32768)
 
     fun clearIndex() {
         indexedLines.clear()
-        idfWeights.clear()
+        invertedIndex.clear()
     }
 
     fun getIndexedCount(): Int = indexedLines.size
 
-    fun getAllIndexedLines(): List<PdfIndexedLine> = indexedLines.toList()
+    fun getAllIndexedLines(): List<PdfIndexedLine> = indexedLines
 
-    fun indexDocumentPages(docTitle: String, pagesText: List<String>) {
-        pagesText.forEachIndexed { pageIdx, rawPage ->
-            val lines = rawPage.lines()
-                .map { it.trim() }
-                .filter { it.length >= 6 }
+    /**
+     * Streams a single extracted PDF page into a low-memory inverted index.
+     * Prevents OutOfMemoryError on 15MB–50MB+ Gurbani PDFs.
+     */
+    fun addSinglePage(docTitle: String, pageNumber: Int, rawPageText: String) {
+        val lines = rawPageText.lines()
+        for (raw in lines) {
+            val line = raw.trim()
+            if (line.length < 5) continue
 
-            for (line in lines) {
-                val tokens = buildSemanticNGrams(line)
-                if (tokens.isNotEmpty()) {
-                    indexedLines.add(
-                        PdfIndexedLine(
-                            docTitle = docTitle,
-                            pageNumber = pageIdx + 1,
-                            text = line,
-                            normalizedTokens = tokens
-                        )
-                    )
+            val lineIndex = indexedLines.size
+            indexedLines.add(
+                PdfIndexedLine(
+                    docTitle = docTitle,
+                    pageNumber = pageNumber,
+                    text = line,
+                    normalizedTokens = emptyList()
+                )
+            )
+
+            val keys = extractSearchKeys(line)
+            for (key in keys) {
+                val postings = invertedIndex.getOrPut(key) { ArrayList(4) }
+                if (postings.isEmpty() || postings.last() != lineIndex) {
+                    postings.add(lineIndex)
                 }
             }
         }
-        rebuildIdf()
     }
 
-    fun semanticSearch(query: String, topK: Int = 20): List<Pair<PdfIndexedLine, Float>> {
-        if (query.isBlank() || indexedLines.isEmpty()) return emptyList()
-        val queryTokens = buildSemanticNGrams(query)
-        val queryVec = toTfIdfVector(queryTokens)
-        if (queryVec.isEmpty()) return emptyList()
-
-        return indexedLines.mapNotNull { line ->
-            val docVec = toTfIdfVector(line.normalizedTokens)
-            val score = cosineSimilarity(queryVec, docVec)
-            if (score > 0.08f) line to score else null
+    fun indexDocumentPages(docTitle: String, pagesText: List<String>) {
+        pagesText.forEachIndexed { idx, text ->
+            addSinglePage(docTitle, idx + 1, text)
         }
-            .sortedByDescending { it.second }
-            .take(topK)
     }
 
-    private fun buildSemanticNGrams(text: String): List<String> {
+    fun semanticSearch(query: String, topK: Int = 25): List<Pair<PdfIndexedLine, Float>> {
+        if (query.isBlank() || indexedLines.isEmpty()) return emptyList()
+
+        val queryKeys = extractSearchKeys(query)
+        if (queryKeys.isEmpty()) return emptyList()
+
+        val scores = HashMap<Int, Float>(256)
+        for (key in queryKeys) {
+            val postings = invertedIndex[key] ?: continue
+            val weight = if (postings.size < 20) 2.5f else if (postings.size < 200) 1.5f else 1.0f
+            for (lineId in postings) {
+                scores[lineId] = (scores[lineId] ?: 0f) + weight
+            }
+        }
+
+        val maxPossible = queryKeys.size * 2.5f
+        return scores.entries
+            .sortedByDescending { it.value }
+            .take(topK)
+            .map { (lineId, rawScore) ->
+                val normalized = (rawScore / maxPossible).coerceIn(0.15f, 0.99f)
+                indexedLines[lineId] to normalized
+            }
+    }
+
+    private fun extractSearchKeys(text: String): Set<String> {
         val cleaned = GurbaniSearchEngine.normalizeGurmukhi(text.lowercase())
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .trim()
+        if (cleaned.isEmpty()) return emptySet()
+
         val words = cleaned.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val grams = mutableListOf<String>()
+        val keys = HashSet<String>(words.size * 2)
+        val initials = StringBuilder()
 
-        words.forEach { w ->
-            grams.add("W:$w")
-            if (w.length >= 3) {
-                for (i in 0..w.length - 3) {
-                    grams.add("G:${w.substring(i, i + 3)}")
-                }
+        for (w in words) {
+            keys.add("W:$w")
+            if (w.length >= 4) {
+                keys.add("P:${w.substring(0, 3)}")
             }
+            initials.append(w[0])
         }
-        val initials = words.mapNotNull { it.firstOrNull() }.joinToString("")
         if (initials.length >= 2) {
-            grams.add("INIT:$initials")
+            keys.add("I:$initials")
         }
-        return grams
-    }
-
-    private fun rebuildIdf() {
-        idfWeights.clear()
-        val totalDocs = indexedLines.size.toDouble().coerceAtLeast(1.0)
-        val docFreq = mutableMapOf<String, Int>()
-        indexedLines.forEach { line ->
-            line.normalizedTokens.toSet().forEach { token ->
-                docFreq[token] = (docFreq[token] ?: 0) + 1
-            }
-        }
-        docFreq.forEach { (token, freq) ->
-            idfWeights[token] = ln((totalDocs + 1.0) / (freq + 1.0)) + 1.0
-        }
-    }
-
-    private fun toTfIdfVector(tokens: List<String>): Map<String, Double> {
-        val tf = mutableMapOf<String, Int>()
-        tokens.forEach { tf[it] = (tf[it] ?: 0) + 1 }
-        return tf.mapValues { (token, count) ->
-            (1.0 + ln(count.toDouble())) * (idfWeights[token] ?: 1.0)
-        }
-    }
-
-    private fun cosineSimilarity(v1: Map<String, Double>, v2: Map<String, Double>): Float {
-        var dot = 0.0
-        var norm1 = 0.0
-        var norm2 = 0.0
-        v1.forEach { (k, w1) ->
-            norm1 += w1 * w1
-            v2[k]?.let { w2 -> dot += w1 * w2 }
-        }
-        v2.values.forEach { w2 -> norm2 += w2 * w2 }
-        val denom = sqrt(norm1) * sqrt(norm2)
-        return if (denom == 0.0) 0f else (dot / denom).toFloat()
+        return keys
     }
 }

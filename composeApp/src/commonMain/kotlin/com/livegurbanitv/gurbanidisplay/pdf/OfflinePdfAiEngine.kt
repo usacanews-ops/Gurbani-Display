@@ -1,7 +1,11 @@
 package com.livegurbanitv.gurbanidisplay.pdf
 
+import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.PdfIndexedLine
+import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
+import kotlin.math.max
+import kotlin.math.min
 
 class OfflinePdfAiEngine {
 
@@ -17,17 +21,12 @@ class OfflinePdfAiEngine {
 
     fun getAllIndexedLines(): List<PdfIndexedLine> = indexedLines
 
-    /**
-     * Streams a single extracted PDF page, converts legacy Gurmukhi fonts to Unicode Punjabi,
-     * and indexes it into a low-memory inverted index.
-     */
     fun addSinglePage(docTitle: String, pageNumber: Int, rawPageText: String) {
         val lines = rawPageText.lines()
         for (raw in lines) {
             val trimmed = raw.trim()
             if (trimmed.length < 4) continue
 
-            // Convert legacy AnmolLipi / GurbaniAkhar / Satluj text to true Gurmukhi Unicode
             val punjabiLine = GurmukhiFontConverter.ensureUnicodeGurmukhi(trimmed)
 
             val lineIndex = indexedLines.size
@@ -56,10 +55,69 @@ class OfflinePdfAiEngine {
         }
     }
 
+    /**
+     * Builds a navigable Shabad sequence around the selected PDF line so
+     * Previous, Main Shabad, and Next buttons step cleanly through the PDF.
+     */
+    fun buildShabadAroundPdfLine(target: PdfIndexedLine): Pair<Shabad, Long> {
+        val centerIdx = indexedLines.indexOfFirst {
+            it.docTitle == target.docTitle &&
+                it.pageNumber == target.pageNumber &&
+                it.text == target.text
+        }.let { if (it >= 0) it else 0 }
+
+        val startIdx = max(0, centerIdx - 15)
+        val endIdx = min(indexedLines.lastIndex, centerIdx + 40)
+
+        val windowLines = if (indexedLines.isEmpty()) {
+            listOf(
+                Pangti(
+                    id = 900000L,
+                    shabadId = 900000,
+                    ang = target.pageNumber,
+                    source = target.docTitle,
+                    raag = "PDF Gutka",
+                    gurmukhi = target.text,
+                    transliteration = "",
+                    englishTranslation = "Page ${target.pageNumber}",
+                    punjabiTranslation = "",
+                    gurmukhiInitials = "",
+                    romanInitials = ""
+                )
+            )
+        } else {
+            (startIdx..endIdx).map { idx ->
+                val item = indexedLines[idx]
+                Pangti(
+                    id = 900000L + idx,
+                    shabadId = 900000 + centerIdx,
+                    ang = item.pageNumber,
+                    source = item.docTitle,
+                    raag = "PDF Page ${item.pageNumber}",
+                    gurmukhi = item.text,
+                    transliteration = "",
+                    englishTranslation = "${item.docTitle} • Page ${item.pageNumber}",
+                    punjabiTranslation = "",
+                    gurmukhiInitials = "",
+                    romanInitials = ""
+                )
+            }
+        }
+
+        val mainLineId = 900000L + centerIdx
+        val shabad = Shabad(
+            shabadId = 900000 + centerIdx,
+            ang = target.pageNumber,
+            source = target.docTitle,
+            raag = "PDF Page ${target.pageNumber}",
+            lines = windowLines
+        )
+        return shabad to mainLineId
+    }
+
     fun semanticSearch(query: String, topK: Int = 25): List<Pair<PdfIndexedLine, Float>> {
         if (query.isBlank() || indexedLines.isEmpty()) return emptyList()
 
-        // Allow searching in either Unicode Gurmukhi or legacy ASCII keys
         val normalizedQuery = GurmukhiFontConverter.ensureUnicodeGurmukhi(query)
         val queryKeys = extractSearchKeys(normalizedQuery)
         if (queryKeys.isEmpty()) return emptyList()

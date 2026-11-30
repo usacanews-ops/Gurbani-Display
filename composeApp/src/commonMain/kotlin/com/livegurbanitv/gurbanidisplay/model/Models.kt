@@ -1,5 +1,6 @@
 package com.livegurbanitv.gurbanidisplay.model
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -14,6 +15,21 @@ val SUPPORTED_MEANING_LANGUAGES = listOf(
     MeaningLanguage("hi", "हिन्दी (Hindi)"),
     MeaningLanguage("es", "Español (Spanish)"),
     MeaningLanguage("fr", "Français (French)")
+)
+
+/**
+ * Exact schema matching verses.json
+ */
+@Serializable
+data class VerseJsonRecord(
+    val ang: Int,
+    @SerialName("verse_index") val verseIndex: Int = 1,
+    val author: String = "",
+    val gurmukhi: String,
+    val transliteration: String = "",
+    val english: String = "",
+    val punjabi: String = "",
+    val hindi: String = ""
 )
 
 @Serializable
@@ -75,8 +91,8 @@ data class PdfIndexedLine(
 
 @Serializable
 data class SyncManifest(
-    val version: String,
-    val lastUpdated: String,
-    val totalShabads: Int,
-    val pangtis: List<Pangti>
+    val version: String = "1.0",
+    val lastUpdated: String = "",
+    val totalShabads: Int = 0,
+    val pangtis: List<Pangti> = emptyList()
 )

@@ -1,17 +1,17 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.Uri
-import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -30,14 +30,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.vosk.Model
+import org.vosk.Recognizer
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URL
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.zip.ZipInputStream
 import kotlin.time.Duration.Companion.seconds
 
 object AndroidPlatformServices : PlatformCastBridge {
 
+    private var appContext: Context? = null
     private var activityRef: WeakReference<Activity>? = null
     private var pdfBatchInvoker: ((onProgress: (Int, Int) -> Unit, onPageBatch: (title: String, pageNum: Int, text: String) -> Unit, onComplete: (String) -> Unit) -> Unit)? = null
     private var micRequester: (() -> Unit)? = null
@@ -60,13 +71,19 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val _voiceStatusMessage = MutableStateFlow("Tap the green microphone button to listen")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
 
+    private val _isOfflineVoiceModelReady = MutableStateFlow(false)
+    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
+
+    private val _voiceModelDownloadProgress = MutableStateFlow(0f)
+    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
+
     private var serverEngine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val sessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private var latestPayloadJson: String = Json.encodeToString(BroadcastPayload())
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var keepListeningLoop = false
+    private var voskModel: Model? = null
+    private var audioRecordJob: Job? = null
 
     fun attachActivity(
         activity: Activity,
@@ -77,97 +94,239 @@ object AndroidPlatformServices : PlatformCastBridge {
         ) -> Unit,
         requestMic: () -> Unit
     ) {
+        appContext = activity.applicationContext
         activityRef = WeakReference(activity)
         pdfBatchInvoker = launchPicker
         micRequester = requestMic
+        checkOfflineModelInstalled()
+    }
+
+    private fun checkOfflineModelInstalled() {
+        val ctx = appContext ?: return
+        val modelDir = File(ctx.filesDir, "vosk-gurbani-model")
+        _isOfflineVoiceModelReady.value = modelDir.exists() && (modelDir.listFiles()?.isNotEmpty() == true)
+    }
+
+    override fun downloadOfflineVoiceModel() {
+        val ctx = appContext ?: return
+        if (_voiceModelDownloadProgress.value > 0f) return
+
+        serverScope.launch(Dispatchers.IO) {
+            try {
+                _voiceStatusMessage.value = "Downloading offline neural voice model (42 MB)..."
+                _voiceModelDownloadProgress.value = 0.05f
+
+                val modelUrl = URL("https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip")
+                val conn = (modelUrl.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = true
+                }
+                val totalBytes = conn.contentLength.coerceAtLeast(42_000_000)
+                val zipFile = File(ctx.cacheDir, "vosk_model.zip")
+
+                BufferedInputStream(conn.inputStream).use { input ->
+                    FileOutputStream(zipFile).use { output ->
+                        val buf = ByteArray(16384)
+                        var downloaded = 0L
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            _voiceModelDownloadProgress.value = (downloaded.toFloat() / totalBytes).coerceIn(0.05f, 0.85f)
+                        }
+                    }
+                }
+
+                _voiceStatusMessage.value = "Unpacking offline voice engine..."
+                val destDir = File(ctx.filesDir, "vosk-gurbani-model")
+                if (destDir.exists()) destDir.deleteRecursively()
+                destDir.mkdirs()
+
+                ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        // Strip top-level folder inside zip
+                        val relPath = entry.name.substringAfter('/', "")
+                        if (relPath.isNotEmpty()) {
+                            val outFile = File(destDir, relPath)
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { zis.copyTo(it) }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+                zipFile.delete()
+                _voiceModelDownloadProgress.value = 1.0f
+                _isOfflineVoiceModelReady.value = true
+                _voiceStatusMessage.value = "Offline Voice Engine Ready! Tap green button to listen."
+            } catch (e: Exception) {
+                _voiceModelDownloadProgress.value = 0f
+                _voiceStatusMessage.value = "Download failed: ${e.message}. Check internet and retry."
+            }
+        }
     }
 
     fun onMicPermissionGranted() {
-        startRecognitionInternal()
+        startVoiceListening()
     }
 
+    @SuppressLint("MissingPermission")
     override fun startVoiceListening() {
         val act = activityRef?.get() ?: return
+        val ctx = appContext ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
             micRequester?.invoke()
             return
         }
-        startRecognitionInternal()
-    }
 
-    override fun stopVoiceListening() {
-        keepListeningLoop = false
-        _isListening.value = false
-        _voiceStatusMessage.value = "Listening stopped"
-        activityRef?.get()?.runOnUiThread {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.destroy()
-            speechRecognizer = null
+        val modelDir = File(ctx.filesDir, "vosk-gurbani-model")
+        if (!modelDir.exists() || modelDir.listFiles().isNullOrEmpty()) {
+            _voiceStatusMessage.value = "Tap 'Download Offline Voice Engine Now' above first."
+            return
         }
-    }
 
-    private fun startRecognitionInternal() {
-        val act = activityRef?.get() ?: return
-        keepListeningLoop = true
+        if (_isListening.value) return
         _isListening.value = true
-        _voiceStatusMessage.value = "Listening in Punjabi (pa-IN)..."
+        _voiceStatusMessage.value = "Loading offline acoustic engine..."
 
-        act.runOnUiThread {
-            speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {
-                        _voiceStatusMessage.value = "Listening to Raagi / Voice..."
-                    }
-                    override fun onBeginningOfSpeech() {
-                        _voiceStatusMessage.value = "Hearing Shabad..."
-                    }
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
+        audioRecordJob?.cancel()
+        audioRecordJob = serverScope.launch(Dispatchers.IO) {
+            var recorder: AudioRecord? = null
+            var recognizer: Recognizer? = null
+            try {
+                if (voskModel == null) {
+                    voskModel = Model(modelDir.absolutePath)
+                }
+                recognizer = Recognizer(voskModel, 16000.0f)
 
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val best = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                        if (!best.isNullOrBlank()) {
-                            _liveRecognizedSpeech.value = best
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+
+                recorder = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    _voiceStatusMessage.value = "Microphone hardware busy."
+                    _isListening.value = false
+                    return@launch
+                }
+
+                recorder.startRecording()
+                _voiceStatusMessage.value = "Listening Live (Zero Beeps • 100% Offline)..."
+
+                val buffer = ShortArray(2048)
+                val jsonParser = Json { ignoreUnknownKeys = true }
+
+                while (isActive && _isListening.value) {
+                    val readCount = recorder.read(buffer, 0, buffer.size)
+                    if (readCount > 0) {
+                        val isFinal = recognizer.acceptWaveForm(buffer, readCount)
+                        val rawJson = if (isFinal) recognizer.result else recognizer.partialResult
+                        val key = if (isFinal) "text" else "partial"
+                        val heardRaw = runCatching {
+                            jsonParser.parseToJsonElement(rawJson).jsonObject[key]?.jsonPrimitive?.content
+                        }.getOrNull().orEmpty().trim()
+
+                        if (heardRaw.isNotEmpty()) {
+                            val gurmukhiHeard = devanagariToGurmukhi(heardRaw)
+                            _liveRecognizedSpeech.value = gurmukhiHeard
                         }
                     }
-
-                    override fun onResults(results: Bundle?) {
-                        val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                        if (!best.isNullOrBlank()) {
-                            _liveRecognizedSpeech.value = best
-                        }
-                        if (keepListeningLoop) restartCycle()
-                    }
-
-                    override fun onError(error: Int) {
-                        if (keepListeningLoop) restartCycle()
-                    }
-
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-                startListening(buildPunjabiSpeechIntent())
+                }
+            } catch (e: Exception) {
+                _voiceStatusMessage.value = "Audio engine error: ${e.message}"
+            } finally {
+                try {
+                    recorder?.stop()
+                    recorder?.release()
+                } catch (_: Exception) { }
+                try {
+                    recognizer?.close()
+                } catch (_: Exception) { }
+                _isListening.value = false
             }
         }
     }
 
-    private fun restartCycle() {
-        activityRef?.get()?.runOnUiThread {
+    override fun stopVoiceListening() {
+        _isListening.value = false
+        audioRecordJob?.cancel()
+        _voiceStatusMessage.value = "Listening stopped"
+    }
+
+    /**
+     * Converts Devanagari acoustic phonemes from Vosk into Gurmukhi Unicode
+     * so VoiceShabadMatcher matches Gurbani & PDF lines directly.
+     */
+    private fun devanagariToGurmukhi(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            val mapped = when (ch) {
+                'अ' -> 'ਅ'; 'आ' -> 'ਆ'; 'इ' -> 'ਇ'; 'ई' -> 'ਈ'; 'उ' -> 'ਉ'; 'ऊ' -> 'ਊ'
+                'ए' -> 'ਏ'; 'ऐ' -> 'ਐ'; 'ओ' -> 'ਓ'; 'औ' -> 'ਔ'
+                'क' -> 'ਕ'; 'ख', 'ख़' -> 'ਖ'; 'ग', 'ग़' -> 'ਗ'; 'घ' -> 'ਘ'; 'ङ' -> 'ਙ'
+                'च' -> 'ਚ'; 'छ' -> 'ਛ'; 'ज', 'ज़' -> 'ਜ'; 'झ' -> 'ਝ'; 'ञ' -> 'ਞ'
+                'ट' -> 'ਟ'; 'ठ' -> 'ਠ'; 'ड', 'ड़' -> 'ਡ'; 'ढ', 'ढ़' -> 'ਢ'; 'ण' -> 'ਣ'
+                'त' -> 'ਤ'; 'थ' -> 'ਥ'; 'द' -> 'ਦ'; 'ध' -> 'ਧ'; 'न' -> 'ਨ'
+                'प' -> 'ਪ'; 'फ', 'फ़' -> 'ਫ'; 'ब' -> 'ਬ'; 'भ' -> 'ਭ'; 'म' -> 'ਮ'
+                'य' -> 'ਯ'; 'र' -> 'ਰ'; 'ल', 'ळ' -> 'ਲ'; 'व' -> 'ਵ'
+                'श', 'ष' -> 'ਸ਼'; 'स' -> 'ਸ'; 'ह' -> 'ਹ'
+                'ा' -> 'ਾ'; 'ि' -> 'ਿ'; 'ी' -> 'ੀ'; 'ु' -> 'ੁ'; 'ू' -> 'ੂ'
+                'े' -> 'ੇ'; 'ै' -> 'ੈ'; 'ो' -> 'ੋ'; 'ौ' -> 'ੌ'
+                'ं' -> 'ਂ'; 'ँ' -> 'ੰ'; '्' -> '੍'
+                else -> ch
+            }
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
+    override fun savePersistedPdfCache(serializedData: String) {
+        val ctx = appContext ?: return
+        serverScope.launch(Dispatchers.IO) {
             try {
-                speechRecognizer?.startListening(buildPunjabiSpeechIntent())
+                File(ctx.filesDir, "saved_pdf_index.tsv").writeText(serializedData, Charsets.UTF_8)
             } catch (_: Exception) { }
         }
     }
 
-    private fun buildPunjabiSpeechIntent(): Intent {
-        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+    override fun loadPersistedPdfCache(): String {
+        val ctx = appContext ?: return ""
+        return try {
+            val file = File(ctx.filesDir, "saved_pdf_index.tsv")
+            if (file.exists()) file.readText(Charsets.UTF_8) else ""
+        } catch (_: Exception) {
+            ""
         }
+    }
+
+    override fun saveSelectedMeaningLanguages(codes: List<String>) {
+        val ctx = appContext ?: return
+        val prefs = ctx.getSharedPreferences("gurbani_tv_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("meaning_langs", codes.take(3).joinToString(",")).apply()
+    }
+
+    override fun loadSelectedMeaningLanguages(): List<String> {
+        val ctx = appContext ?: return listOf("pa", "en")
+        val prefs = ctx.getSharedPreferences("gurbani_tv_prefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString("meaning_langs", null) ?: return listOf("pa", "en")
+        return raw.split(",").filter { it.isNotBlank() }.take(3)
     }
 
     override fun startLocalDisplayServer(port: Int) {
@@ -234,7 +393,6 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     override fun pickAndExtractPdfPages(onExtracted: (title: String, pages: List<String>) -> Unit) {
-        // Handled via startStreamingPdfPicker for large PDF safety
     }
 
     override fun startStreamingPdfPicker(
@@ -320,6 +478,7 @@ object AndroidPlatformServices : PlatformCastBridge {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Live Gurbani TV Display</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Gurmukhi:wght@400;700&display=swap" rel="stylesheet">
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -337,23 +496,21 @@ object AndroidPlatformServices : PlatformCastBridge {
   }
   #gurmukhi {
     color: #FFD166;
-    font-size: 5.2vw;
+    font-size: 5.0vw;
     font-weight: 700;
     line-height: 1.45;
-    margin-bottom: 2.5vh;
+    margin-bottom: 2.2vh;
     text-shadow: 0 4px 20px rgba(0,0,0,0.8);
   }
-  #translit {
-    color: #A5F3FC;
-    font-size: 2.3vw;
-    margin-bottom: 2vh;
-  }
-  #translation {
-    color: #F8FAFC;
-    font-size: 2.5vw;
+  .meaning-line {
+    font-size: 2.4vw;
     line-height: 1.4;
     max-width: 88vw;
+    margin-bottom: 1.4vh;
   }
+  .meaning-0 { color: #A5F3FC; }
+  .meaning-1 { color: #F8FAFC; }
+  .meaning-2 { color: #CBD5E1; }
   #meta {
     position: fixed;
     bottom: 2vh;
@@ -366,8 +523,7 @@ object AndroidPlatformServices : PlatformCastBridge {
 <body>
   <div id="stage">
     <div id="gurmukhi">ੴ ਸਤਿਗੁਰ ਪ੍ਰਸਾਦਿ ॥</div>
-    <div id="translit">Live Gurbani TV Display Connected</div>
-    <div id="translation">Waiting for Shabad selection...</div>
+    <div id="meanings"></div>
   </div>
   <div id="meta">Live Gurbani TV</div>
 <script>
@@ -382,9 +538,18 @@ object AndroidPlatformServices : PlatformCastBridge {
       }
       stage.style.opacity = '1';
       document.getElementById('gurmukhi').textContent = data.gurmukhi || '';
-      document.getElementById('gurmukhi').style.fontSize = (5.2 * (data.fontScale || 1)) + 'vw';
-      document.getElementById('translit').textContent = data.transliteration || '';
-      document.getElementById('translation').textContent = data.translation || '';
+      document.getElementById('gurmukhi').style.fontSize = (5.0 * (data.fontScale || 1)) + 'vw';
+      const container = document.getElementById('meanings');
+      container.innerHTML = '';
+      const list = (data.orderedMeanings && data.orderedMeanings.length > 0)
+        ? data.orderedMeanings
+        : (data.translation ? data.translation.split('\n') : []);
+      list.forEach((text, i) => {
+        const div = document.createElement('div');
+        div.className = 'meaning-line meaning-' + i;
+        div.textContent = text;
+        container.appendChild(div);
+      });
       document.getElementById('meta').textContent = data.sourceInfo || '';
     };
     ws.onclose = () => setTimeout(connect, 1500);

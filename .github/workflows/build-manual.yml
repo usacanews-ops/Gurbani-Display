@@ -36,6 +36,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Download Bundled Noto Sans Gurmukhi Fonts
+        run: |
+          mkdir -p composeApp/src/androidMain/assets/fonts
+          curl -L -s "https://raw.githubusercontent.com/notofonts/gurmukhi/main/fonts/NotoSansGurmukhi/hinted/ttf/NotoSansGurmukhi-Regular.ttf" -o composeApp/src/androidMain/assets/fonts/NotoSansGurmukhi-Regular.ttf || true
+          curl -L -s "https://raw.githubusercontent.com/notofonts/gurmukhi/main/fonts/NotoSansGurmukhi/hinted/ttf/NotoSansGurmukhi-Bold.ttf" -o composeApp/src/androidMain/assets/fonts/NotoSansGurmukhi-Bold.ttf || true
+
       - name: Generate Gradle Wrapper if missing
         run: |
           if [ ! -f ./gradlew ]; then

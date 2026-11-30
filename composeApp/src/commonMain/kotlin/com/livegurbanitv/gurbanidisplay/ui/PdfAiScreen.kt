@@ -40,15 +40,15 @@ fun PdfAiScreen(
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text(
-            text = "Offline AI PDF Shabad Finder",
+            text = "Sri Guru Granth Sahib Ji Darpan & PDF AI",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
         Text(
-            text = "Search by 1st letter of each word (e.g. ਮਜਪਭ) or full words. Uploaded PDFs stay saved automatically.",
+            text = "Search by 1st letter of each word (e.g. ਮਜਪਭ), Gurmukhi, or English pronunciation.",
             style = MaterialTheme.typography.bodyMedium
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         Button(
             onClick = {
@@ -72,7 +72,7 @@ fun PdfAiScreen(
                         if (pdfAiEngine.getIndexedCount() > 0) {
                             loadedDocName = pdfAiEngine.getLoadedDocTitle()
                             indexedCount = pdfAiEngine.getIndexedCount()
-                            progressText = "Saved! $indexedCount lines ready (persisted offline)."
+                            progressText = "Saved! $indexedCount lines ready."
                             castBridge.savePersistedPdfCache(pdfAiEngine.serializeToStorage())
                         } else {
                             progressText = "No text extracted."
@@ -81,14 +81,14 @@ fun PdfAiScreen(
                 )
             },
             enabled = !isIndexing,
-            modifier = Modifier.fillMaxWidth().height(58.dp),
+            modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = RoundedCornerShape(14.dp)
         ) {
             Icon(Icons.Default.PictureAsPdf, contentDescription = "Import PDF")
             Spacer(Modifier.width(10.dp))
             Text(
-                text = if (isIndexing) progressText else "Upload / Replace PDF File",
-                fontSize = 17.sp
+                text = if (isIndexing) progressText else "Load Custom PDF (Optional)",
+                fontSize = 16.sp
             )
         }
 
@@ -99,26 +99,25 @@ fun PdfAiScreen(
 
         Spacer(Modifier.height(8.dp))
         Text(
-            text = if (progressText.isNotBlank() && !isIndexing) "$loadedDocName • $progressText"
-            else "Saved in Memory: $loadedDocName ($indexedCount lines)",
-            fontSize = 15.sp,
+            text = "Active Database: $loadedDocName ($indexedCount lines)",
+            fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             color = SaffronPrimary
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         OutlinedTextField(
             value = aiQuery,
             onValueChange = { aiQuery = it },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 62.dp),
             textStyle = LocalTextStyle.current.copy(fontSize = 20.sp),
             placeholder = { Text("Type 1st letters (ਮਜਪਭ) or words...", fontSize = 18.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = "AI Search") },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search") },
             shape = RoundedCornerShape(14.dp),
             singleLine = true
         )
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(matches) { (line, score) ->
                 Card(
@@ -133,12 +132,29 @@ fun PdfAiScreen(
                             text = line.text,
                             fontSize = 21.sp,
                             fontWeight = FontWeight.Bold,
-                            color = NavyDeep
+                            color = DarpanRedGurmukhi
                         )
+                        if (line.pronunciation.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = line.pronunciation,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = DarpanBlackPronunciation
+                            )
+                        }
+                        if (line.meaning.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = line.meaning,
+                                fontSize = 15.sp,
+                                color = DarpanBlueMeaning
+                            )
+                        }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${line.docTitle} • Page ${line.pageNumber} • Match ${(score * 100).toInt()}%",
-                            fontSize = 14.sp,
+                            text = "${line.docTitle} • Ang/Page ${line.pageNumber} • Match ${(score * 100).toInt()}%",
+                            fontSize = 13.sp,
                             color = SaffronPrimary,
                             fontWeight = FontWeight.SemiBold
                         )

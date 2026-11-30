@@ -19,11 +19,14 @@ object VoiceShabadMatcher {
         pdfLines: List<PdfIndexedLine> = emptyList(),
         topK: Int = 5
     ): List<VoiceMatchResult> {
-        val spokenSkeleton = toPhoneticSkeleton(spokenText)
+        // Use the most recent ~12 words from the rolling Kirtan stream so slow singing aligns cleanly
+        val recentWords = spokenText.trim().split(Regex("\\s+")).takeLast(12).joinToString(" ")
+        val spokenSkeleton = toPhoneticSkeleton(recentWords)
         if (spokenSkeleton.length < 3) return emptyList()
 
         val results = mutableListOf<VoiceMatchResult>()
 
+        // 1. Match against built-in/synced corpus
         for (pangti in corpus) {
             val targetGurmukhi = toPhoneticSkeleton(pangti.gurmukhi)
             val targetRoman = toPhoneticSkeleton(pangti.transliteration)
@@ -36,22 +39,25 @@ object VoiceShabadMatcher {
             }
         }
 
+        // 2. Match against embedded Sri Guru Granth Sahib Ji Darpan PDF (both Gurmukhi & English Pronunciation)
         pdfLines.forEachIndexed { idx, pdfLine ->
-            val targetSkeleton = toPhoneticSkeleton(pdfLine.text)
-            val score = slidingSimilarity(spokenSkeleton, targetSkeleton)
-            if (score >= 0.45f) {
+            val targetGurmukhi = toPhoneticSkeleton(pdfLine.text)
+            val targetPron = toPhoneticSkeleton(pdfLine.pronunciation)
+            val score = max(
+                slidingSimilarity(spokenSkeleton, targetGurmukhi),
+                if (targetPron.isNotEmpty()) slidingSimilarity(spokenSkeleton, targetPron) else 0f
+            )
+            if (score >= 0.44f) {
                 val syntheticPangti = Pangti(
                     id = 800000L + idx,
                     shabadId = 800000 + idx,
                     ang = pdfLine.pageNumber,
                     source = pdfLine.docTitle,
-                    raag = "PDF Voice Match",
+                    raag = "Darpan Page ${pdfLine.pageNumber}",
                     gurmukhi = pdfLine.text,
-                    transliteration = "",
-                    englishTranslation = "Matched from ${pdfLine.docTitle} (Page ${pdfLine.pageNumber})",
-                    punjabiTranslation = "",
-                    gurmukhiInitials = "",
-                    romanInitials = ""
+                    transliteration = pdfLine.pronunciation,
+                    englishTranslation = pdfLine.meaning,
+                    meanings = mapOf("en" to pdfLine.meaning)
                 )
                 results.add(VoiceMatchResult(pangti = syntheticPangti, confidence = score, matchedFromPdf = true))
             }
@@ -60,9 +66,14 @@ object VoiceShabadMatcher {
         return results.sortedByDescending { it.confidence }.take(topK)
     }
 
+    /**
+     * Collapses slow Kirtan alaaps, stretched vowels, and repeated syllables
+     * into a clean consonant skeleton.
+     */
     fun toPhoneticSkeleton(input: String): String {
         val sb = StringBuilder()
         var prevChar = '\u0000'
+        var prevTwo = ""
 
         for (rawCh in input.lowercase()) {
             val mapped = when (rawCh) {
@@ -88,8 +99,13 @@ object VoiceShabadMatcher {
                 else -> '\u0000'
             }
             if (mapped != '\u0000' && mapped != prevChar) {
-                sb.append(mapped)
-                prevChar = mapped
+                // Also collapse repeated 2-consonant alaap oscillations (e.g., "rgrg" -> "rg")
+                val candidateTwo = "$prevChar$mapped"
+                if (candidateTwo != prevTwo) {
+                    sb.append(mapped)
+                    prevTwo = candidateTwo
+                    prevChar = mapped
+                }
             }
         }
         return sb.toString()
@@ -98,6 +114,7 @@ object VoiceShabadMatcher {
     private fun slidingSimilarity(query: String, target: String): Float {
         if (query.isEmpty() || target.isEmpty()) return 0f
         if (target.contains(query)) return 0.96f
+        if (query.contains(target) && target.length >= 4) return 0.90f
 
         val qLen = query.length
         if (target.length <= qLen + 3) {

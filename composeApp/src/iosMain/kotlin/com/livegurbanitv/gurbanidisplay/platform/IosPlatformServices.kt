@@ -1,5 +1,6 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
+import androidx.compose.ui.text.font.FontFamily
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -7,6 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
 import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationOpenSettingsURLString
+
+actual fun provideGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
 object IosPlatformServices : PlatformCastBridge {
     private val _isServerRunning = MutableStateFlow(false)
@@ -26,6 +29,12 @@ object IosPlatformServices : PlatformCastBridge {
 
     private val _voiceStatusMessage = MutableStateFlow("Tap Listen to start SFSpeechRecognizer")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
+
+    private val _isOfflineVoiceModelReady = MutableStateFlow(true)
+    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
+
+    private val _voiceModelDownloadProgress = MutableStateFlow(1f)
+    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
 
     override fun startLocalDisplayServer(port: Int) {
         _isServerRunning.value = true

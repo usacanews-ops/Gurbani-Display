@@ -27,6 +27,10 @@ import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 
+val DarpanRedGurmukhi = Color(0xFFC8102E)
+val DarpanBlackPronunciation = Color(0xFF111827)
+val DarpanBlueMeaning = Color(0xFF0B5394)
+
 @Composable
 fun LiveStageScreen(
     shabad: Shabad?,
@@ -60,10 +64,15 @@ fun LiveStageScreen(
     val activePangti = shabad.lines.getOrNull(currentIndex) ?: shabad.lines.first()
 
     val orderedMeaningTexts = remember(activePangti, selectedMeaningLanguages) {
-        selectedMeaningLanguages
+        val list = selectedMeaningLanguages
             .take(3)
             .map { code -> activePangti.getMeaningFor(code) }
             .filter { it.isNotBlank() }
+        if (list.isEmpty() && activePangti.englishTranslation.isNotBlank()) {
+            listOf(activePangti.englishTranslation)
+        } else {
+            list
+        }
     }
 
     LaunchedEffect(currentIndex) {
@@ -87,12 +96,14 @@ fun LiveStageScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        // Live Projector Preview Card in Darpan Colors (White Background: Red Gurmukhi, Black Pronunciation, Blue Meaning)
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0A1628)),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            border = androidx.compose.foundation.BorderStroke(2.dp, NavyDeep),
             shape = RoundedCornerShape(16.dp)
         ) {
-            Column(modifier = Modifier.padding(18.dp)) {
+            Column(modifier = Modifier.padding(16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -100,29 +111,43 @@ fun LiveStageScreen(
                 ) {
                     Text(
                         text = if (isBlankScreen) "SCREEN PAUSED (BLANK)" else "LIVE ON BIG SCREEN",
-                        color = if (isBlankScreen) Color(0xFFFBBF24) else Color(0xFF4ADE80),
-                        fontSize = 15.sp,
+                        color = if (isBlankScreen) SaffronPrimary else EmeraldLive,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Page/Ang ${activePangti.ang}",
-                        color = Color.White.copy(alpha = 0.85f),
-                        fontSize = 15.sp
+                        text = "Ang/Page ${activePangti.ang}",
+                        color = NavyDeep,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
+                // 1. RED: Gurmukhi Line
                 Text(
                     text = activePangti.gurmukhi,
-                    color = Color(0xFFFFD166),
+                    color = DarpanRedGurmukhi,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
                     lineHeight = 34.sp
                 )
-                orderedMeaningTexts.forEachIndexed { idx, meaning ->
-                    Spacer(Modifier.height(6.dp))
+                // 2. BLACK: English Pronunciation
+                if (activePangti.transliteration.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = activePangti.transliteration,
+                        color = DarpanBlackPronunciation,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        lineHeight = 24.sp
+                    )
+                }
+                // 3. BLUE: Meaning(s)
+                orderedMeaningTexts.forEach { meaning ->
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = meaning,
-                        color = if (idx == 0) Color(0xFFA5F3FC) else Color.White,
+                        color = DarpanBlueMeaning,
                         fontSize = 16.sp,
                         lineHeight = 22.sp
                     )
@@ -130,8 +155,9 @@ fun LiveStageScreen(
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
+        // Previous | Main Shabad | Next Buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -144,7 +170,7 @@ fun LiveStageScreen(
                     }
                 },
                 enabled = currentIndex > 0,
-                modifier = Modifier.weight(1f).height(62.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = NavyDeep)
             ) {
@@ -158,7 +184,7 @@ fun LiveStageScreen(
                     currentIndex = mainShabadIndex
                     isBlankScreen = false
                 },
-                modifier = Modifier.weight(1.15f).height(62.dp),
+                modifier = Modifier.weight(1.15f).height(60.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (currentIndex == mainShabadIndex) EmeraldLive else SaffronPrimary
@@ -177,7 +203,7 @@ fun LiveStageScreen(
                     }
                 },
                 enabled = currentIndex < shabad.lines.lastIndex,
-                modifier = Modifier.weight(1f).height(62.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = NavyDeep)
             ) {
@@ -195,32 +221,32 @@ fun LiveStageScreen(
         ) {
             OutlinedButton(
                 onClick = { isBlankScreen = !isBlankScreen },
-                modifier = Modifier.weight(1.3f).height(50.dp),
+                modifier = Modifier.weight(1.3f).height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Icon(Icons.Default.VisibilityOff, contentDescription = "Blank Screen")
                 Spacer(Modifier.width(6.dp))
-                Text(if (isBlankScreen) "Resume TV" else "Blank TV", fontSize = 16.sp)
+                Text(if (isBlankScreen) "Resume TV" else "Blank TV", fontSize = 15.sp)
             }
             OutlinedButton(
                 onClick = { fontScale = (fontScale - 0.1f).coerceAtLeast(0.7f) },
-                modifier = Modifier.weight(0.7f).height(50.dp),
+                modifier = Modifier.weight(0.7f).height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Icon(Icons.Default.Remove, contentDescription = "Smaller")
-                Text("A-", fontSize = 16.sp)
+                Text("A-", fontSize = 15.sp)
             }
             OutlinedButton(
                 onClick = { fontScale = (fontScale + 0.1f).coerceAtMost(1.8f) },
-                modifier = Modifier.weight(0.7f).height(50.dp),
+                modifier = Modifier.weight(0.7f).height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Icon(Icons.Default.Add, contentDescription = "Larger")
-                Text("A+", fontSize = 16.sp)
+                Text("A+", fontSize = 15.sp)
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
         LazyColumn(
             state = listState,
@@ -235,8 +261,8 @@ fun LiveStageScreen(
                         .fillMaxWidth()
                         .background(
                             when {
-                                isSelected -> SaffronPrimary.copy(alpha = 0.16f)
-                                isMain -> EmeraldLive.copy(alpha = 0.08f)
+                                isSelected -> Color(0xFFFFF7ED)
+                                isMain -> Color(0xFFF0FDF4)
                                 else -> CardWhite
                             },
                             RoundedCornerShape(12.dp)
@@ -269,19 +295,25 @@ fun LiveStageScreen(
                         Text(
                             text = line.gurmukhi,
                             fontSize = 21.sp,
-                            fontWeight = if (isSelected || isMain) FontWeight.Bold else FontWeight.Normal,
-                            color = NavyDeep
+                            fontWeight = FontWeight.Bold,
+                            color = DarpanRedGurmukhi
                         )
-                        selectedMeaningLanguages.take(3).forEach { code ->
-                            val m = line.getMeaningFor(code)
-                            if (m.isNotBlank()) {
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = m,
-                                    fontSize = 15.sp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-                                )
-                            }
+                        if (line.transliteration.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = line.transliteration,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = DarpanBlackPronunciation
+                            )
+                        }
+                        if (line.englishTranslation.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = line.englishTranslation,
+                                fontSize = 15.sp,
+                                color = DarpanBlueMeaning
+                            )
                         }
                     }
                 }

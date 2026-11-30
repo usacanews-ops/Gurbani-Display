@@ -10,7 +10,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
-import com.livegurbanitv.gurbanidisplay.model.Pangti
+import com.livegurbanitv.gurbanidisplay.model.PdfIndexedLine
 import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.network.providePlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
@@ -101,22 +101,35 @@ fun App() {
                         pdfAiEngine = pdfAiEngine,
                         castBridge = castBridge,
                         onShabadGuessed = { pangti, autoProject ->
-                            val shabad = searchEngine.getShabadById(pangti.shabadId) ?: Shabad(
-                                shabadId = pangti.shabadId,
-                                ang = pangti.ang,
-                                source = pangti.source,
-                                raag = pangti.raag,
-                                lines = listOf(pangti)
-                            )
-                            activeShabad = shabad
-                            selectedLineId = pangti.id
+                            if (pangti.id >= 800000L) {
+                                val (pdfShabad, mainId) = pdfAiEngine.buildShabadAroundPdfLine(
+                                    PdfIndexedLine(
+                                        docTitle = pangti.source,
+                                        pageNumber = pangti.ang,
+                                        text = pangti.gurmukhi,
+                                        normalizedTokens = emptyList()
+                                    )
+                                )
+                                activeShabad = pdfShabad
+                                selectedLineId = mainId
+                            } else {
+                                activeShabad = searchEngine.getShabadById(pangti.shabadId) ?: Shabad(
+                                    shabadId = pangti.shabadId,
+                                    ang = pangti.ang,
+                                    source = pangti.source,
+                                    raag = pangti.raag,
+                                    lines = listOf(pangti)
+                                )
+                                selectedLineId = pangti.id
+                            }
+
                             if (autoProject) {
                                 castBridge.broadcastPangti(
                                     BroadcastPayload(
                                         gurmukhi = pangti.gurmukhi,
                                         transliteration = pangti.transliteration,
                                         translation = pangti.englishTranslation,
-                                        sourceInfo = "${pangti.source} • Ang ${pangti.ang}"
+                                        sourceInfo = "${pangti.source} • Ang/Page ${pangti.ang}"
                                     )
                                 )
                             } else {
@@ -141,27 +154,9 @@ fun App() {
                         pdfAiEngine = pdfAiEngine,
                         castBridge = castBridge,
                         onSelectPdfLine = { pdfLine ->
-                            val customPangti = Pangti(
-                                id = 99999L,
-                                shabadId = 99999,
-                                ang = pdfLine.pageNumber,
-                                source = pdfLine.docTitle,
-                                raag = "PDF Gutka",
-                                gurmukhi = pdfLine.text,
-                                transliteration = "",
-                                englishTranslation = "",
-                                punjabiTranslation = "",
-                                gurmukhiInitials = "",
-                                romanInitials = ""
-                            )
-                            activeShabad = Shabad(
-                                shabadId = 99999,
-                                ang = pdfLine.pageNumber,
-                                source = pdfLine.docTitle,
-                                raag = "PDF Gutka",
-                                lines = listOf(customPangti)
-                            )
-                            selectedLineId = 99999L
+                            val (pdfShabad, mainLineId) = pdfAiEngine.buildShabadAroundPdfLine(pdfLine)
+                            activeShabad = pdfShabad
+                            selectedLineId = mainLineId
                             activeTab = 2
                         }
                     )

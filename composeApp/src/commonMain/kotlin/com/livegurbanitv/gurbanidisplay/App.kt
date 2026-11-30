@@ -40,6 +40,17 @@ fun App() {
             val savedPdf = castBridge.loadPersistedPdfCache()
             if (savedPdf.isNotBlank()) {
                 pdfAiEngine.restoreFromStorage(savedPdf)
+            } else {
+                castBridge.extractEmbeddedDarpanPdf(
+                    onEntryExtracted = { title, pageNum, gurmukhi, pron, mean ->
+                        pdfAiEngine.addStructuredEntry(title, pageNum, gurmukhi, pron, mean)
+                    },
+                    onComplete = {
+                        if (pdfAiEngine.getIndexedCount() > 0) {
+                            castBridge.savePersistedPdfCache(pdfAiEngine.serializeToStorage())
+                        }
+                    }
+                )
             }
         }
     }
@@ -94,7 +105,7 @@ fun App() {
                         selected = activeTab == 3,
                         onClick = { activeTab = 3 },
                         icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = "PDF AI", modifier = Modifier.size(26.dp)) },
-                        label = { Text("PDF AI", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                        label = { Text("Darpan PDF", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
                     )
                     NavigationBarItem(
                         selected = activeTab == 4,
@@ -117,7 +128,9 @@ fun App() {
                                     PdfIndexedLine(
                                         docTitle = pangti.source,
                                         pageNumber = pangti.ang,
-                                        text = pangti.gurmukhi
+                                        text = pangti.gurmukhi,
+                                        pronunciation = pangti.transliteration,
+                                        meaning = pangti.englishTranslation
                                     )
                                 )
                                 activeShabad = pdfShabad

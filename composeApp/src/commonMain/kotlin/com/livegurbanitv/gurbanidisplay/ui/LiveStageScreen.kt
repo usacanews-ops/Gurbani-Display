@@ -31,6 +31,7 @@ import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 fun LiveStageScreen(
     shabad: Shabad?,
     initialLineId: Long?,
+    selectedMeaningLanguages: List<String>,
     castBridge: PlatformCastBridge
 ) {
     if (shabad == null) {
@@ -58,19 +59,27 @@ fun LiveStageScreen(
 
     val activePangti = shabad.lines.getOrNull(currentIndex) ?: shabad.lines.first()
 
+    val orderedMeaningTexts = remember(activePangti, selectedMeaningLanguages) {
+        selectedMeaningLanguages
+            .take(3)
+            .map { code -> activePangti.getMeaningFor(code) }
+            .filter { it.isNotBlank() }
+    }
+
     LaunchedEffect(currentIndex) {
         if (currentIndex in shabad.lines.indices) {
             listState.animateScrollToItem(currentIndex)
         }
     }
 
-    LaunchedEffect(activePangti, isBlankScreen, fontScale) {
+    LaunchedEffect(activePangti, isBlankScreen, fontScale, orderedMeaningTexts) {
         castBridge.broadcastPangti(
             BroadcastPayload(
                 isBlankScreen = isBlankScreen,
                 gurmukhi = activePangti.gurmukhi,
                 transliteration = activePangti.transliteration,
-                translation = activePangti.englishTranslation,
+                translation = orderedMeaningTexts.joinToString("\n"),
+                orderedMeanings = orderedMeaningTexts,
                 sourceInfo = "${activePangti.source} • Ang/Page ${activePangti.ang}",
                 fontScale = fontScale
             )
@@ -78,7 +87,6 @@ fun LiveStageScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        // Live Projector Preview Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF0A1628)),
@@ -110,12 +118,13 @@ fun LiveStageScreen(
                     fontWeight = FontWeight.Bold,
                     lineHeight = 34.sp
                 )
-                if (activePangti.englishTranslation.isNotBlank()) {
+                orderedMeaningTexts.forEachIndexed { idx, meaning ->
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = activePangti.englishTranslation,
-                        color = Color.White,
-                        fontSize = 15.sp
+                        text = meaning,
+                        color = if (idx == 0) Color(0xFFA5F3FC) else Color.White,
+                        fontSize = 16.sp,
+                        lineHeight = 22.sp
                     )
                 }
             }
@@ -123,7 +132,6 @@ fun LiveStageScreen(
 
         Spacer(Modifier.height(12.dp))
 
-        // Primary 3-Button Shabad Navigation: Previous | Main Shabad | Next
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -181,7 +189,6 @@ fun LiveStageScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Secondary TV Display Controls
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -215,7 +222,6 @@ fun LiveStageScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Scrollable PDF / Shabad Pangti List
         LazyColumn(
             state = listState,
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -266,6 +272,17 @@ fun LiveStageScreen(
                             fontWeight = if (isSelected || isMain) FontWeight.Bold else FontWeight.Normal,
                             color = NavyDeep
                         )
+                        selectedMeaningLanguages.take(3).forEach { code ->
+                            val m = line.getMeaningFor(code)
+                            if (m.isNotBlank()) {
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = m,
+                                    fontSize = 15.sp,
+                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
                     }
                 }
             }

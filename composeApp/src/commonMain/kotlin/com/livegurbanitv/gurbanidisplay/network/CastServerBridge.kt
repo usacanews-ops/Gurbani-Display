@@ -18,6 +18,8 @@ interface PlatformCastBridge {
     fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
     fun loadBundledVersesJson(): String = ""
+    fun savePersistedVersesJson(rawJson: String) {}
+    fun loadPersistedVersesJson(): String = ""
 
     fun startLocalDisplayServer(port: Int = 8080)
     fun stopLocalDisplayServer()

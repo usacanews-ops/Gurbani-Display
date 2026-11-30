@@ -30,6 +30,13 @@ interface PlatformCastBridge {
     ) {
     }
 
+    fun extractEmbeddedDarpanPdf(
+        onEntryExtracted: (docTitle: String, pageNum: Int, gurmukhi: String, pronunciation: String, meaning: String) -> Unit,
+        onComplete: () -> Unit
+    ) {
+        onComplete()
+    }
+
     fun downloadOfflineVoiceModel() {}
     fun startVoiceListening()
     fun stopVoiceListening()

@@ -18,26 +18,29 @@ class OfflinePdfAiEngine {
     fun getAllIndexedLines(): List<PdfIndexedLine> = indexedLines
 
     /**
-     * Streams a single extracted PDF page into a low-memory inverted index.
-     * Prevents OutOfMemoryError on 15MB–50MB+ Gurbani PDFs.
+     * Streams a single extracted PDF page, converts legacy Gurmukhi fonts to Unicode Punjabi,
+     * and indexes it into a low-memory inverted index.
      */
     fun addSinglePage(docTitle: String, pageNumber: Int, rawPageText: String) {
         val lines = rawPageText.lines()
         for (raw in lines) {
-            val line = raw.trim()
-            if (line.length < 5) continue
+            val trimmed = raw.trim()
+            if (trimmed.length < 4) continue
+
+            // Convert legacy AnmolLipi / GurbaniAkhar / Satluj text to true Gurmukhi Unicode
+            val punjabiLine = GurmukhiFontConverter.ensureUnicodeGurmukhi(trimmed)
 
             val lineIndex = indexedLines.size
             indexedLines.add(
                 PdfIndexedLine(
                     docTitle = docTitle,
                     pageNumber = pageNumber,
-                    text = line,
+                    text = punjabiLine,
                     normalizedTokens = emptyList()
                 )
             )
 
-            val keys = extractSearchKeys(line)
+            val keys = extractSearchKeys(punjabiLine)
             for (key in keys) {
                 val postings = invertedIndex.getOrPut(key) { ArrayList(4) }
                 if (postings.isEmpty() || postings.last() != lineIndex) {
@@ -56,7 +59,9 @@ class OfflinePdfAiEngine {
     fun semanticSearch(query: String, topK: Int = 25): List<Pair<PdfIndexedLine, Float>> {
         if (query.isBlank() || indexedLines.isEmpty()) return emptyList()
 
-        val queryKeys = extractSearchKeys(query)
+        // Allow searching in either Unicode Gurmukhi or legacy ASCII keys
+        val normalizedQuery = GurmukhiFontConverter.ensureUnicodeGurmukhi(query)
+        val queryKeys = extractSearchKeys(normalizedQuery)
         if (queryKeys.isEmpty()) return emptyList()
 
         val scores = HashMap<Int, Float>(256)
@@ -90,7 +95,7 @@ class OfflinePdfAiEngine {
 
         for (w in words) {
             keys.add("W:$w")
-            if (w.length >= 4) {
+            if (w.length >= 3) {
                 keys.add("P:${w.substring(0, 3)}")
             }
             initials.append(w[0])

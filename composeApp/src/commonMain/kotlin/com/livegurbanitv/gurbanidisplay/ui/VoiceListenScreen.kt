@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
@@ -34,6 +35,9 @@ fun VoiceListenScreen(
     val isListening by castBridge.isListening.collectAsState()
     val spokenText by castBridge.liveRecognizedSpeech.collectAsState()
     val statusMsg by castBridge.voiceStatusMessage.collectAsState()
+    val isModelReady by castBridge.isOfflineVoiceModelReady.collectAsState()
+    val downloadProgress by castBridge.voiceModelDownloadProgress.collectAsState()
+
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
 
@@ -47,7 +51,7 @@ fun VoiceListenScreen(
 
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        if (autoProjectEnabled && top != null && top.confidence >= 0.78f && top.pangti.id != lastAutoProjectedId) {
+        if (autoProjectEnabled && top != null && top.confidence >= 0.72f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             onShabadGuessed(top.pangti, true)
         }
@@ -65,6 +69,46 @@ fun VoiceListenScreen(
             color = NavyDeep
         )
 
+        // One-Time Offline Neural Voice Model Setup Banner (Zero Beeps, 100% Offline)
+        if (!isModelReady) {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3CD))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "One-Time Setup: Download Offline Kirtan Voice Engine (42 MB)",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = NavyDeep
+                    )
+                    Text(
+                        text = "Eliminates system beeps and listens continuously offline during Kirtan.",
+                        fontSize = 14.sp
+                    )
+                    if (downloadProgress > 0f && downloadProgress < 1f) {
+                        LinearProgressIndicator(
+                            progress = { downloadProgress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Button(
+                        onClick = { castBridge.downloadOfflineVoiceModel() },
+                        enabled = downloadProgress == 0f,
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = "Download")
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (downloadProgress > 0f) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Download Offline Voice Engine Now",
+                            fontSize = 16.sp
+                        )
+                    }
+                }
+            }
+        }
+
         Button(
             onClick = {
                 if (isListening) castBridge.stopVoiceListening()
@@ -72,7 +116,7 @@ fun VoiceListenScreen(
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(78.dp),
+                .height(76.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
@@ -104,7 +148,7 @@ fun VoiceListenScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
-                    Text("Automatically display top match when 78%+ sure", fontSize = 14.sp)
+                    Text("Automatically display top match when 72%+ sure", fontSize = 14.sp)
                 }
                 Switch(
                     checked = autoProjectEnabled,
@@ -130,16 +174,16 @@ fun VoiceListenScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Heard words will appear here..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Heard Gurbani words will stream here..." else "\"$spokenText\"",
                     color = Color.White,
-                    fontSize = 20.sp,
+                    fontSize = 21.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Listening for Shabad lines..." else "Top Guessed Shabads (Tap to Display):",
+            text = if (guesses.isEmpty()) "Waiting for Shabad audio..." else "Top Guessed Shabads (Tap to Display):",
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -156,7 +200,7 @@ fun VoiceListenScreen(
                         .fillMaxWidth()
                         .clickable { onShabadGuessed(match.pangti, false) },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 75) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = if (pct >= 72) BorderStroke(2.dp, EmeraldLive) else null,
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -165,7 +209,7 @@ fun VoiceListenScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "${match.pangti.source} • Ang ${match.pangti.ang}",
+                                text = "${match.pangti.source} • Page/Ang ${match.pangti.ang}",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = SaffronPrimary
@@ -174,7 +218,7 @@ fun VoiceListenScreen(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 75) EmeraldLive else NavyDeep
+                                color = if (pct >= 72) EmeraldLive else NavyDeep
                             )
                         }
                         Spacer(Modifier.height(6.dp))
@@ -183,16 +227,8 @@ fun VoiceListenScreen(
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
                             color = NavyDeep,
-                            lineHeight = 32.sp
+                            lineHeight = 34.sp
                         )
-                        if (match.pangti.englishTranslation.isNotBlank()) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = match.pangti.englishTranslation,
-                                fontSize = 16.sp,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-                            )
-                        }
                     }
                 }
             }

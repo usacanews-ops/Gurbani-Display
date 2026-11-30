@@ -11,6 +11,8 @@ interface PlatformCastBridge {
     val isListening: StateFlow<Boolean>
     val liveRecognizedSpeech: StateFlow<String>
     val voiceStatusMessage: StateFlow<String>
+    val isOfflineVoiceModelReady: StateFlow<Boolean>
+    val voiceModelDownloadProgress: StateFlow<Float>
 
     fun startLocalDisplayServer(port: Int = 8080)
     fun stopLocalDisplayServer()
@@ -23,11 +25,16 @@ interface PlatformCastBridge {
         onPageExtracted: (title: String, pageNum: Int, text: String) -> Unit,
         onComplete: (title: String) -> Unit
     ) {
-        // Default no-op for platforms using pickAndExtractPdfPages
     }
 
+    fun downloadOfflineVoiceModel() {}
     fun startVoiceListening()
     fun stopVoiceListening()
+
+    fun savePersistedPdfCache(serializedData: String) {}
+    fun loadPersistedPdfCache(): String = ""
+    fun saveSelectedMeaningLanguages(codes: List<String>) {}
+    fun loadSelectedMeaningLanguages(): List<String> = listOf("pa", "en")
 }
 
 expect fun providePlatformCastBridge(): PlatformCastBridge

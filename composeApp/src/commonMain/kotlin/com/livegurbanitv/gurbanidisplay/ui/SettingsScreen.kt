@@ -56,7 +56,6 @@ fun SettingsScreen(
     ) {
         Text("TV Display, Languages & Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
 
-        // Card 1: Meaning Languages Selector (Max 3)
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("1. Meaning Languages on Screen (Max 3)", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
@@ -95,13 +94,12 @@ fun SettingsScreen(
             }
         }
 
-        // Card 2: Large Screen / Projector Link
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("2. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                 Text(
                     text = if (isServerRunning)
-                        "Active! Open this address on the Projector PC or Smart TV browser:\n$serverUrl\nConnected Screens: $connectedCount"
+                        "Active! Open this address on the Projector PC or Smart TV browser:\n$serverUrl\nConnected Screens:$connectedCount"
                     else
                         "Start the local wireless screen server to project Gurbani without internet.",
                     fontSize = 17.sp
@@ -129,7 +127,6 @@ fun SettingsScreen(
             }
         }
 
-        // Card 3: Offline Gurbani Database Sync (Supports both verses.json [...] and SyncManifest {...})
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("3. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)

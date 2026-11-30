@@ -1,5 +1,6 @@
 package com.livegurbanitv.gurbanidisplay.network
 
+import androidx.compose.ui.text.font.FontFamily
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import kotlinx.coroutines.flow.StateFlow
 
@@ -13,6 +14,8 @@ interface PlatformCastBridge {
     val voiceStatusMessage: StateFlow<String>
     val isOfflineVoiceModelReady: StateFlow<Boolean>
     val voiceModelDownloadProgress: StateFlow<Float>
+
+    fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
     fun startLocalDisplayServer(port: Int = 8080)
     fun stopLocalDisplayServer()

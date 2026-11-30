@@ -60,7 +60,7 @@ data class BroadcastPayload(
     val orderedMeanings: List<String> = emptyList(),
     val sourceInfo: String = "",
     val fontScale: Float = 1.0f,
-    val themeMode: String = "DARK_STAGE"
+    val themeMode: String = "DARPAN_TRICOLOR"
 )
 
 @Serializable
@@ -68,6 +68,8 @@ data class PdfIndexedLine(
     val docTitle: String,
     val pageNumber: Int,
     val text: String,
+    val pronunciation: String = "",
+    val meaning: String = "",
     val normalizedTokens: List<String> = emptyList()
 )
 

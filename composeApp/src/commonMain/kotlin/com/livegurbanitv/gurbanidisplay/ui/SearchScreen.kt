@@ -25,8 +25,7 @@ fun SearchScreen(
     var query by remember { mutableStateOf("") }
     var selectedSource by remember { mutableStateOf("ALL") }
     val results = remember(query, selectedSource) {
-        if (query.isBlank()) searchEngine.searchByInitials("s", selectedSource)
-        else searchEngine.searchByInitials(query, selectedSource)
+        searchEngine.searchByInitials(query, selectedSource)
     }
 
     Column(
@@ -35,17 +34,17 @@ fun SearchScreen(
             .padding(16.dp)
     ) {
         Text(
-            text = "Initial-Letter Shabad Search",
+            text = "Gurbani Shabad Search (${searchEngine.corpusSize()} Verses)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "Type first letters in Gurmukhi (ਸਗਨ) or English (sgn)",
+            text = "Type 1st letters in Gurmukhi (ਮਜਪਭ), English (ssj), words, or Ang number",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         OutlinedTextField(
             value = query,
@@ -54,7 +53,7 @@ fun SearchScreen(
                 .fillMaxWidth()
                 .heightIn(min = 64.dp),
             textStyle = LocalTextStyle.current.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold),
-            placeholder = { Text("Type initial letters...", fontSize = 20.sp) },
+            placeholder = { Text("Type initials, words, or Ang...", fontSize = 19.sp) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(28.dp)) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
@@ -70,19 +69,19 @@ fun SearchScreen(
         Spacer(Modifier.height(10.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("ALL" to "All Bani", "SGGS" to "Guru Granth Sahib", "Dasam" to "Dasam Granth").forEach { (code, label) ->
+            listOf("ALL" to "All Angs", "Guru Nanak" to "Guru Nanak", "Guru Amardas" to "Guru Amardas", "Guru Ramdas" to "Guru Ramdas").forEach { (code, label) ->
                 FilterChip(
                     selected = selectedSource == code,
                     onClick = { selectedSource = code },
-                    label = { Text(label, fontSize = 16.sp, modifier = Modifier.padding(vertical = 6.dp)) }
+                    label = { Text(label, fontSize = 14.sp, modifier = Modifier.padding(vertical = 4.dp)) }
                 )
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
         LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize()
         ) {
             items(results, key = { it.id }) { pangti ->
@@ -91,27 +90,41 @@ fun SearchScreen(
                         .fillMaxWidth()
                         .clickable { onPangtiSelected(pangti) },
                     shape = RoundedCornerShape(16.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
+                        // 1. RED: Gurmukhi
                         Text(
                             text = pangti.gurmukhi,
-                            fontSize = 23.sp,
+                            fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
-                            lineHeight = 34.sp,
-                            color = NavyDeep
+                            lineHeight = 33.sp,
+                            color = DarpanRedGurmukhi
                         )
+                        // 2. BLACK: Transliteration
+                        if (pangti.transliteration.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = pangti.transliteration,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = DarpanBlackPronunciation
+                            )
+                        }
+                        // 3. BLUE: Translation
+                        if (pangti.englishTranslation.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = pangti.englishTranslation,
+                                fontSize = 15.sp,
+                                color = DarpanBlueMeaning
+                            )
+                        }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = pangti.transliteration,
-                            fontSize = 17.sp,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "${pangti.source} • Ang ${pangti.ang} • ${pangti.raag}",
-                            fontSize = 15.sp,
+                            text = "${pangti.source} • ${pangti.raag}",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = SaffronPrimary
                         )

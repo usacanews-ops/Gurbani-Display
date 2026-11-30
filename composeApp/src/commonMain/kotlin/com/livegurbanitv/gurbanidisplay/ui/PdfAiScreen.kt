@@ -26,6 +26,8 @@ fun PdfAiScreen(
 ) {
     var indexedCount by remember { mutableStateOf(pdfAiEngine.getIndexedCount()) }
     var loadedDocName by remember { mutableStateOf("No PDF loaded yet") }
+    var isIndexing by remember { mutableStateOf(false) }
+    var progressText by remember { mutableStateOf("") }
     var aiQuery by remember { mutableStateOf("") }
     val matches = remember(aiQuery, indexedCount) {
         pdfAiEngine.semanticSearch(aiQuery)
@@ -45,23 +47,45 @@ fun PdfAiScreen(
 
         Button(
             onClick = {
-                castBridge.pickAndExtractPdfPages { title, pages ->
-                    pdfAiEngine.indexDocumentPages(title, pages)
-                    loadedDocName = title
-                    indexedCount = pdfAiEngine.getIndexedCount()
-                }
+                isIndexing = true
+                progressText = "Opening PDF..."
+                castBridge.startStreamingPdfPicker(
+                    onProgress = { cur, tot ->
+                        progressText = "Indexing Page $cur of $tot..."
+                        indexedCount = pdfAiEngine.getIndexedCount()
+                    },
+                    onPageExtracted = { title, pageNum, text ->
+                        pdfAiEngine.addSinglePage(title, pageNum, text)
+                    },
+                    onComplete = { title ->
+                        isIndexing = false
+                        loadedDocName = title
+                        indexedCount = pdfAiEngine.getIndexedCount()
+                        progressText = "Ready! $indexedCount lines searchable by Voice & Text."
+                    }
+                )
             },
+            enabled = !isIndexing,
             modifier = Modifier.fillMaxWidth().height(58.dp),
             shape = RoundedCornerShape(14.dp)
         ) {
             Icon(Icons.Default.PictureAsPdf, contentDescription = "Import PDF")
             Spacer(Modifier.width(10.dp))
-            Text("Select PDF File (Offline AI Index)", fontSize = 18.sp)
+            Text(
+                text = if (isIndexing) progressText else "Select PDF File (Offline AI Index)",
+                fontSize = 17.sp
+            )
+        }
+
+        if (isIndexing) {
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "Loaded: $loadedDocName ($indexedCount lines indexed)",
+            text = if (progressText.isNotBlank() && !isIndexing) "$loadedDocName • $progressText"
+            else "Loaded: $loadedDocName ($indexedCount lines indexed)",
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = SaffronPrimary

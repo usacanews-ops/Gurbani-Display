@@ -1,0 +1,54 @@
+package com.livegurbanitv.gurbanidisplay.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class Pangti(
+    val id: Long,
+    val shabadId: Int,
+    val ang: Int,
+    val source: String,
+    val raag: String,
+    val gurmukhi: String,
+    val transliteration: String,
+    val englishTranslation: String,
+    val punjabiTranslation: String,
+    val gurmukhiInitials: String,
+    val romanInitials: String
+)
+
+@Serializable
+data class Shabad(
+    val shabadId: Int,
+    val ang: Int,
+    val source: String,
+    val raag: String,
+    val lines: List<Pangti>
+)
+
+@Serializable
+data class BroadcastPayload(
+    val isBlankScreen: Boolean = false,
+    val gurmukhi: String = "",
+    val transliteration: String = "",
+    val translation: String = "",
+    val sourceInfo: String = "",
+    val fontScale: Float = 1.0f,
+    val themeMode: String = "DARK_STAGE"
+)
+
+@Serializable
+data class PdfIndexedLine(
+    val docTitle: String,
+    val pageNumber: Int,
+    val text: String,
+    val normalizedTokens: List<String>
+)
+
+@Serializable
+data class SyncManifest(
+    val version: String,
+    val lastUpdated: String,
+    val totalShabads: Int,
+    val pangtis: List<Pangti>
+)

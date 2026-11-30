@@ -1,0 +1,128 @@
+package com.livegurbanitv.gurbanidisplay.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.livegurbanitv.gurbanidisplay.model.SyncManifest
+import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
+import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
+import io.ktor.client.*
+import io.ktor.client.engine.cio.*
+import io.ktor.client.request.*
+import io.ktor.client.statement.*
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+
+@Composable
+fun SettingsScreen(
+    searchEngine: GurbaniSearchEngine,
+    castBridge: PlatformCastBridge
+) {
+    val scope = rememberCoroutineScope()
+    val isServerRunning by castBridge.isServerRunning.collectAsState()
+    val serverUrl by castBridge.serverUrl.collectAsState()
+    val connectedCount by castBridge.connectedScreensCount.collectAsState()
+
+    var syncUrl by remember { mutableStateOf("https://www.searchgurbani.com/api/gurbani_sync.json") }
+    var syncStatus by remember { mutableStateOf("Offline Database Ready (${searchEngine.corpusSize()} pangtis loaded)") }
+    var isSyncing by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("TV Connection & Database Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
+
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("1. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text(
+                    text = if (isServerRunning)
+                        "Active! Open this address on the Projector PC or Smart TV browser:\n$serverUrl\nConnected Screens: $connectedCount"
+                    else
+                        "Start the local wireless screen server to project Gurbani without internet.",
+                    fontSize = 17.sp
+                )
+                Button(
+                    onClick = {
+                        if (isServerRunning) castBridge.stopLocalDisplayServer()
+                        else castBridge.startLocalDisplayServer(8080)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (isServerRunning) "Stop Big Screen Server" else "Start Big Screen Server", fontSize = 18.sp)
+                }
+
+                OutlinedButton(
+                    onClick = { castBridge.openWifiDirectOrCastSettings() },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Cast, contentDescription = "Wi-Fi Direct")
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Wi-Fi Direct / TV Cast Settings", fontSize = 17.sp)
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("2. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text(
+                    text = "App works 100% offline. Tap Sync only when you want to download new Bani updates.",
+                    fontSize = 16.sp
+                )
+                OutlinedTextField(
+                    value = syncUrl,
+                    onValueChange = { syncUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Sync Server Endpoint") },
+                    singleLine = true
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            isSyncing = true
+                            syncStatus = "Checking for updates..."
+                            try {
+                                val client = HttpClient(CIO)
+                                val body = client.get(syncUrl).bodyAsText()
+                                val json = Json { ignoreUnknownKeys = true }
+                                val manifest = json.decodeFromString<SyncManifest>(body)
+                                searchEngine.replaceCorpus(manifest.pangtis)
+                                syncStatus = "Synced v${manifest.version} (${manifest.pangtis.size} pangtis)"
+                                client.close()
+                            } catch (e: Exception) {
+                                syncStatus = "Offline mode active (Sync skipped: ${e.message ?: "No network"})"
+                            } finally {
+                                isSyncing = false
+                            }
+                        }
+                    },
+                    enabled = !isSyncing,
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = "Sync")
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isSyncing) "Syncing..." else "Sync Gurbani Data Now", fontSize = 18.sp)
+                }
+                Text(
+                    text = syncStatus,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = EmeraldLive
+                )
+            }
+        }
+    }
+}

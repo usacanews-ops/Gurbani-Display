@@ -9,9 +9,9 @@ import kotlin.math.min
 
 class OfflinePdfAiEngine {
 
-    private val indexedLines = ArrayList<PdfIndexedLine>(16384)
-    private val lineInitials = ArrayList<String>(16384)
-    private val invertedIndex = HashMap<String, MutableList<Int>>(32768)
+    private val indexedLines = ArrayList<PdfIndexedLine>(32768)
+    private val lineInitials = ArrayList<String>(32768)
+    private val invertedIndex = HashMap<String, MutableList<Int>>(65536)
 
     fun clearIndex() {
         indexedLines.clear()
@@ -21,35 +21,40 @@ class OfflinePdfAiEngine {
 
     fun getIndexedCount(): Int = indexedLines.size
 
-    fun getLoadedDocTitle(): String = indexedLines.firstOrNull()?.docTitle ?: "No PDF loaded yet"
+    fun getLoadedDocTitle(): String = indexedLines.firstOrNull()?.docTitle ?: "Sri Guru Granth Sahib Ji Darpan"
 
     fun getAllIndexedLines(): List<PdfIndexedLine> = indexedLines
 
-    fun addSinglePage(docTitle: String, pageNumber: Int, rawPageText: String) {
-        val convertedPage = GurmukhiFontConverter.ensureUnicodeGurmukhi(rawPageText)
-        val formattedPangtis = GurmukhiLineFormatter.segmentIntoPangtis(convertedPage)
+    /**
+     * Adds structured Darpan entries (Red Gurmukhi + Black Pronunciation + Blue Meaning)
+     * in pure Unicode without altering any Gurmukhi code points.
+     */
+    fun addStructuredEntry(
+        docTitle: String,
+        pageNumber: Int,
+        gurmukhi: String,
+        pronunciation: String,
+        meaning: String
+    ) {
+        val cleanGurmukhi = gurmukhi.trim()
+        if (cleanGurmukhi.length < 2) return
 
-        for (pangtiText in formattedPangtis) {
-            if (pangtiText.length < 3) continue
-            addFormattedLineInternal(docTitle, pageNumber, pangtiText)
-        }
-    }
-
-    private fun addFormattedLineInternal(docTitle: String, pageNumber: Int, pangtiText: String) {
         val lineIndex = indexedLines.size
         indexedLines.add(
             PdfIndexedLine(
                 docTitle = docTitle,
                 pageNumber = pageNumber,
-                text = pangtiText,
+                text = cleanGurmukhi,
+                pronunciation = pronunciation.trim(),
+                meaning = meaning.trim(),
                 normalizedTokens = emptyList()
             )
         )
 
-        val initSignature = computeNormalizedInitials(pangtiText)
+        val initSignature = computeNormalizedInitials(cleanGurmukhi)
         lineInitials.add(initSignature)
 
-        val keys = extractSearchKeys(pangtiText, initSignature)
+        val keys = extractSearchKeys(cleanGurmukhi, pronunciation, initSignature)
         for (key in keys) {
             val postings = invertedIndex.getOrPut(key) { ArrayList(4) }
             if (postings.isEmpty() || postings.last() != lineIndex) {
@@ -58,20 +63,31 @@ class OfflinePdfAiEngine {
         }
     }
 
-    fun indexDocumentPages(docTitle: String, pagesText: List<String>) {
-        pagesText.forEachIndexed { idx, text ->
-            addSinglePage(docTitle, idx + 1, text)
+    fun addSinglePage(docTitle: String, pageNumber: Int, rawPageText: String) {
+        val formattedPangtis = GurmukhiLineFormatter.segmentIntoPangtis(rawPageText)
+        for (pangtiText in formattedPangtis) {
+            addStructuredEntry(
+                docTitle = docTitle,
+                pageNumber = pageNumber,
+                gurmukhi = pangtiText,
+                pronunciation = "",
+                meaning = ""
+            )
         }
     }
 
     fun serializeToStorage(): String {
-        val sb = StringBuilder(indexedLines.size * 64)
+        val sb = StringBuilder(indexedLines.size * 128)
         for (item in indexedLines) {
-            val safeTitle = item.docTitle.replace("\t", " ").replace("\n", " ")
-            val safeText = item.text.replace("\t", " ").replace("\n", " ")
-            sb.append(safeTitle).append('\t')
+            val t = item.docTitle.replace("\t", " ").replace("\n", " ")
+            val g = item.text.replace("\t", " ").replace("\n", " ")
+            val p = item.pronunciation.replace("\t", " ").replace("\n", " ")
+            val m = item.meaning.replace("\t", " ").replace("\n", " ")
+            sb.append(t).append('\t')
                 .append(item.pageNumber).append('\t')
-                .append(safeText).append('\n')
+                .append(g).append('\t')
+                .append(p).append('\t')
+                .append(m).append('\n')
         }
         return sb.toString()
     }
@@ -81,21 +97,21 @@ class OfflinePdfAiEngine {
         clearIndex()
         for (rawLine in serializedData.lineSequence()) {
             if (rawLine.isBlank()) continue
-            val parts = rawLine.split('\t', limit = 3)
-            if (parts.size == 3) {
+            val parts = rawLine.split('\t', limit = 5)
+            if (parts.size >= 3) {
                 val title = parts[0]
                 val page = parts[1].toIntOrNull() ?: 1
-                val text = parts[2]
-                addFormattedLineInternal(title, page, text)
+                val gurmukhi = parts[2]
+                val pron = if (parts.size >= 4) parts[3] else ""
+                val mean = if (parts.size >= 5) parts[4] else ""
+                addStructuredEntry(title, page, gurmukhi, pron, mean)
             }
         }
     }
 
     fun buildShabadAroundPdfLine(target: PdfIndexedLine): Pair<Shabad, Long> {
         val centerIdx = indexedLines.indexOfFirst {
-            it.docTitle == target.docTitle &&
-                it.pageNumber == target.pageNumber &&
-                it.text == target.text
+            it.pageNumber == target.pageNumber && it.text == target.text
         }.let { if (it >= 0) it else 0 }
 
         val startIdx = max(0, centerIdx - 15)
@@ -108,9 +124,11 @@ class OfflinePdfAiEngine {
                     shabadId = 900000,
                     ang = target.pageNumber,
                     source = target.docTitle,
-                    raag = "PDF Gutka",
+                    raag = "Ang / Page ${target.pageNumber}",
                     gurmukhi = target.text,
-                    englishTranslation = "Page ${target.pageNumber}"
+                    transliteration = target.pronunciation,
+                    englishTranslation = target.meaning,
+                    meanings = mapOf("en" to target.meaning)
                 )
             )
         } else {
@@ -121,9 +139,11 @@ class OfflinePdfAiEngine {
                     shabadId = 900000 + centerIdx,
                     ang = item.pageNumber,
                     source = item.docTitle,
-                    raag = "PDF Page ${item.pageNumber}",
+                    raag = "Ang / Page ${item.pageNumber}",
                     gurmukhi = item.text,
-                    englishTranslation = "${item.docTitle} • Page ${item.pageNumber}"
+                    transliteration = item.pronunciation,
+                    englishTranslation = item.meaning,
+                    meanings = mapOf("en" to item.meaning)
                 )
             }
         }
@@ -133,20 +153,20 @@ class OfflinePdfAiEngine {
             shabadId = 900000 + centerIdx,
             ang = target.pageNumber,
             source = target.docTitle,
-            raag = "PDF Page ${target.pageNumber}",
+            raag = "Ang / Page ${target.pageNumber}",
             lines = windowLines
         )
         return shabad to mainLineId
     }
 
-    fun semanticSearch(query: String, topK: Int = 30): List<Pair<PdfIndexedLine, Float>> {
+    fun semanticSearch(query: String, topK: Int = 35): List<Pair<PdfIndexedLine, Float>> {
         if (query.isBlank() || indexedLines.isEmpty()) return emptyList()
 
-        val convertedQuery = GurmukhiFontConverter.ensureUnicodeGurmukhi(query.trim())
-        val compactQuery = GurbaniSearchEngine.normalizeGurmukhi(convertedQuery.replace(" ", "").lowercase())
-
+        val cleanQuery = query.trim()
+        val compactQuery = GurbaniSearchEngine.normalizeGurmukhi(cleanQuery.replace(" ", "").lowercase())
         val results = LinkedHashMap<Int, Float>()
 
+        // 1. 1-Char-Per-Word Initial Search (e.g., ਮਜਪਭ)
         if (compactQuery.length >= 2) {
             for (i in lineInitials.indices) {
                 val init = lineInitials[i]
@@ -158,13 +178,14 @@ class OfflinePdfAiEngine {
             }
         }
 
-        val initSig = computeNormalizedInitials(convertedQuery)
-        val queryKeys = extractSearchKeys(convertedQuery, initSig)
+        // 2. Gurmukhi, English Pronunciation & Meaning Word Search
+        val initSig = computeNormalizedInitials(cleanQuery)
+        val queryKeys = extractSearchKeys(cleanQuery, cleanQuery, initSig)
         if (queryKeys.isNotEmpty()) {
             val scores = HashMap<Int, Float>(256)
             for (key in queryKeys) {
                 val postings = invertedIndex[key] ?: continue
-                val weight = if (postings.size < 20) 2.5f else if (postings.size < 200) 1.5f else 1.0f
+                val weight = if (postings.size < 25) 2.5f else if (postings.size < 250) 1.5f else 1.0f
                 for (lineId in postings) {
                     scores[lineId] = (scores[lineId] ?: 0f) + weight
                 }
@@ -202,8 +223,9 @@ class OfflinePdfAiEngine {
             .joinToString("")
     }
 
-    private fun extractSearchKeys(text: String, initSignature: String): Set<String> {
-        val cleaned = GurbaniSearchEngine.normalizeGurmukhi(text.lowercase())
+    private fun extractSearchKeys(gurmukhi: String, pronunciation: String, initSignature: String): Set<String> {
+        val combined = "$gurmukhi$pronunciation"
+        val cleaned = GurbaniSearchEngine.normalizeGurmukhi(combined.lowercase())
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .trim()
         if (cleaned.isEmpty()) return emptySet()

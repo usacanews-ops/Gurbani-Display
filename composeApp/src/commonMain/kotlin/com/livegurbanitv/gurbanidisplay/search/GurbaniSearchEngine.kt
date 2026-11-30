@@ -2,14 +2,15 @@ package com.livegurbanitv.gurbanidisplay.search
 
 import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.Shabad
+import com.livegurbanitv.gurbanidisplay.pdf.GurmukhiLineFormatter
 
 class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) {
 
-    private var corpus: List<Pangti> = initialPangtis
+    private var corpus: List<Pangti> = formatCorpusLines(initialPangtis)
 
     fun replaceCorpus(newPangtis: List<Pangti>) {
         if (newPangtis.isNotEmpty()) {
-            corpus = newPangtis
+            corpus = formatCorpusLines(newPangtis)
         }
     }
 
@@ -28,9 +29,19 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
             .filter { sourceFilter == "ALL" || it.source.equals(sourceFilter, ignoreCase = true) }
             .filter { pangti ->
                 if (isGurmukhi) {
-                    normalizeGurmukhi(pangti.gurmukhiInitials).startsWith(normalizedQuery)
+                    val init = if (pangti.gurmukhiInitials.isNotBlank()) {
+                        normalizeGurmukhi(pangti.gurmukhiInitials)
+                    } else {
+                        normalizeGurmukhi(extractGurmukhiInitials(pangti.gurmukhi))
+                    }
+                    init.startsWith(normalizedQuery)
                 } else {
-                    pangti.romanInitials.lowercase().startsWith(normalizedQuery)
+                    val rInit = if (pangti.romanInitials.isNotBlank()) {
+                        pangti.romanInitials.lowercase()
+                    } else {
+                        extractRomanInitials(pangti.transliteration).lowercase()
+                    }
+                    rInit.startsWith(normalizedQuery)
                 }
             }
             .take(60)
@@ -50,6 +61,41 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
         )
     }
 
+    private fun formatCorpusLines(input: List<Pangti>): List<Pangti> {
+        val formatted = ArrayList<Pangti>(input.size)
+        var runningId = 1L
+        for (p in input) {
+            val segments = GurmukhiLineFormatter.segmentIntoPangtis(p.gurmukhi)
+            if (segments.size <= 1) {
+                val gText = segments.firstOrNull() ?: p.gurmukhi
+                formatted.add(
+                    p.copy(
+                        id = runningId++,
+                        gurmukhi = gText,
+                        gurmukhiInitials = extractGurmukhiInitials(gText),
+                        romanInitials = if (p.romanInitials.isNotBlank()) p.romanInitials else extractRomanInitials(p.transliteration)
+                    )
+                )
+            } else {
+                segments.forEachIndexed { idx, seg ->
+                    formatted.add(
+                        p.copy(
+                            id = runningId++,
+                            gurmukhi = seg,
+                            // Attach translations to the first segment of a split line
+                            punjabiTranslation = if (idx == 0) p.punjabiTranslation else "",
+                            englishTranslation = if (idx == 0) p.englishTranslation else "",
+                            meanings = if (idx == 0) p.meanings else emptyMap(),
+                            gurmukhiInitials = extractGurmukhiInitials(seg),
+                            romanInitials = if (idx == 0) extractRomanInitials(p.transliteration) else ""
+                        )
+                    )
+                }
+            }
+        }
+        return formatted
+    }
+
     companion object {
         fun normalizeGurmukhi(input: String): String {
             val stripChars = setOf(
@@ -61,10 +107,15 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
         }
 
         fun extractGurmukhiInitials(line: String): String {
-            return line.split(" ", "॥", "।")
+            return line
+                .replace(Regex("[॥।0-9੦-੯]"), " ")
+                .split(Regex("\\s+"))
                 .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.all { ch -> ch.isDigit() || ch in '\u0A66'..'\u0A6F' } }
-                .mapNotNull { word -> word.firstOrNull { it in '\u0A05'..'\u0A39' || it in '\u0A59'..'\u0A5E' } }
+                .filter { it.isNotEmpty() }
+                .mapNotNull { word ->
+                    val norm = normalizeGurmukhi(word)
+                    norm.firstOrNull { it in '\u0A05'..'\u0A39' || it in '\u0A59'..'\u0A5E' }
+                }
                 .joinToString("")
         }
 
@@ -109,7 +160,11 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
                 Triple(7, 10, "ਦੇਹ ਸਿਵਾ ਬਰੁ ਮੋਹਿ ਇਹੈ ਸੁਭ ਕਰਮਨ ਤੇ ਕਬਹੂੰ ਨ ਟਰੋਂ ॥") to
                     Triple("deh sivaa bar mohi ihai subh karman te kabhoon na taron.",
                         "O Lord, grant me this boon: may I never deter from righteous deeds.",
-                        "ਹੇ ਅਕਾਲ ਪੁਰਖ! ਮੈਨੂੰ ਇਹ ਵਰ ਦਿਓ ਕਿ ਮੈਂ ਚੰਗੇ ਕੰਮ ਕਰਨ ਤੋਂ ਕਦੇ ਪਿੱਛੇ ਨਾ ਹਟਾਂ।")
+                        "ਹੇ ਅਕਾਲ ਪੁਰਖ! ਮੈਨੂੰ ਇਹ ਵਰ ਦਿਓ ਕਿ ਮੈਂ ਚੰਗੇ ਕੰਮ ਕਰਨ ਤੋਂ ਕਦੇ ਪਿੱਛੇ ਨਾ ਹਟਾਂ।"),
+                Triple(8, 250, "ਮਾਇਆ ਜਾਲੁ ਪਸਾਰਿਆ ਭੀਤਰਿ ਚੋਗ ਬਣਾਇ ॥") to
+                    Triple("maa-i-aa jaal pasaari-aa bheetar chog banaa-ay.",
+                        "He has spread out the net of Maya, and inside it, He has placed the bait.",
+                        "ਪਰਮਾਤਮਾ ਨੇ ਮਾਇਆ ਦਾ ਜਾਲ ਖਿਲਾਰਿਆ ਹੋਇਆ ਹੈ, ਅਤੇ ਇਸ ਦੇ ਅੰਦਰ (ਵਿਸ਼ਿਆਂ ਦੀ) ਚੋਗ ਬਣਾਈ ਹੋਈ ਹੈ।")
             )
 
             return raw.mapIndexed { idx, (meta, text) ->
@@ -126,12 +181,14 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
                         3 -> "Sorath"
                         5 -> "Anand Sahib"
                         7 -> "Chandi Charitar"
+                        8 -> "Gauri Sukhmani"
                         else -> "Gurbani"
                     },
                     gurmukhi = gurmukhi,
                     transliteration = translit,
                     englishTranslation = eng,
                     punjabiTranslation = punj,
+                    meanings = mapOf("pa" to punj, "en" to eng),
                     gurmukhiInitials = extractGurmukhiInitials(gurmukhi),
                     romanInitials = extractRomanInitials(translit)
                 )

@@ -7,12 +7,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import io.ktor.http.*
@@ -37,7 +39,7 @@ import kotlin.time.Duration.Companion.seconds
 object AndroidPlatformServices : PlatformCastBridge {
 
     private var activityRef: WeakReference<Activity>? = null
-    private var pdfPickerInvoker: (((String, List<String>) -> Unit) -> Unit)? = null
+    private var pdfBatchInvoker: ((onProgress: (Int, Int) -> Unit, onPageBatch: (title: String, pageNum: Int, text: String) -> Unit, onComplete: (String) -> Unit) -> Unit)? = null
     private var micRequester: (() -> Unit)? = null
 
     private val _isServerRunning = MutableStateFlow(false)
@@ -68,11 +70,15 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     fun attachActivity(
         activity: Activity,
-        launchPicker: ((String, List<String>) -> Unit) -> Unit,
+        launchPicker: (
+            onProgress: (Int, Int) -> Unit,
+            onPageBatch: (title: String, pageNum: Int, text: String) -> Unit,
+            onComplete: (String) -> Unit
+        ) -> Unit,
         requestMic: () -> Unit
     ) {
         activityRef = WeakReference(activity)
-        pdfPickerInvoker = launchPicker
+        pdfBatchInvoker = launchPicker
         micRequester = requestMic
     }
 
@@ -228,23 +234,65 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     override fun pickAndExtractPdfPages(onExtracted: (title: String, pages: List<String>) -> Unit) {
-        pdfPickerInvoker?.invoke(onExtracted)
+        // Handled via startStreamingPdfPicker for large PDF safety
     }
 
-    fun extractPdfFromUri(context: Context, uri: Uri): Pair<String, List<String>> {
-        val pages = mutableListOf<String>()
-        val title = uri.lastPathSegment ?: "Imported_Gurbani.pdf"
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            PDDocument.load(stream).use { doc ->
-                val stripper = PDFTextStripper()
-                for (p in 1..doc.numberOfPages) {
-                    stripper.startPage = p
-                    stripper.endPage = p
-                    pages.add(stripper.getText(doc))
+    override fun startStreamingPdfPicker(
+        onProgress: (currentPage: Int, totalPages: Int) -> Unit,
+        onPageExtracted: (title: String, pageNum: Int, text: String) -> Unit,
+        onComplete: (title: String) -> Unit
+    ) {
+        pdfBatchInvoker?.invoke(onProgress, onPageExtracted, onComplete)
+    }
+
+    fun streamPdfFromUri(
+        context: Context,
+        uri: Uri,
+        onProgress: (Int, Int) -> Unit,
+        onPageExtracted: (String, Int, String) -> Unit,
+        onComplete: (String) -> Unit
+    ) {
+        serverScope.launch(Dispatchers.IO) {
+            val title = queryDisplayName(context, uri)
+            try {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    PDDocument.load(stream, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                        val total = doc.numberOfPages
+                        val stripper = PDFTextStripper().apply {
+                            sortByPosition = true
+                        }
+                        for (p in 1..total) {
+                            stripper.startPage = p
+                            stripper.endPage = p
+                            val pageText = stripper.getText(doc)
+                            onPageExtracted(title, p, pageText)
+                            if (p % 10 == 0 || p == total) {
+                                withContext(Dispatchers.Main) {
+                                    onProgress(p, total)
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                withContext(Dispatchers.Main) {
+                    onComplete(title)
                 }
             }
         }
-        return title to pages
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String {
+        var name = uri.lastPathSegment ?: "Gurbani_Document.pdf"
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                name = cursor.getString(idx) ?: name
+            }
+        }
+        return name
     }
 
     private fun getLocalIpAddress(): String {

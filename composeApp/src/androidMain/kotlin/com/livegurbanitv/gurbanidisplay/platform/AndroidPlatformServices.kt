@@ -49,48 +49,12 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.zip.ZipInputStream
 import kotlin.time.Duration.Companion.seconds
 
-actual fun provideGurmukhiFontFamily(): FontFamily {
-    val ctx = AndroidPlatformServices.getAppContextOrNull() ?: return FontFamily.SansSerif
-    return try {
-        val assetList = ctx.assets.list("fonts")?.toSet().orEmpty()
-        if ("NotoSansGurmukhi-Regular.ttf" in assetList && "NotoSansGurmukhi-Bold.ttf" in assetList) {
-            FontFamily(
-                Font(resId = 0, weight = FontWeight.Normal) // fallback check below
-            )
-        }
-        val regFile = File(ctx.filesDir, "NotoSansGurmukhi-Regular.ttf")
-        val boldFile = File(ctx.filesDir, "NotoSansGurmukhi-Bold.ttf")
-        if ("NotoSansGurmukhi-Regular.ttf" in assetList && !regFile.exists()) {
-            ctx.assets.open("fonts/NotoSansGurmukhi-Regular.ttf").use { input ->
-                regFile.outputStream().use { input.copyTo(it) }
-            }
-        }
-        if ("NotoSansGurmukhi-Bold.ttf" in assetList && !boldFile.exists()) {
-            ctx.assets.open("fonts/NotoSansGurmukhi-Bold.ttf").use { input ->
-                boldFile.outputStream().use { input.copyTo(it) }
-            }
-        }
-        if (regFile.exists() && boldFile.exists()) {
-            FontFamily(
-                Font(regFile, FontWeight.Normal),
-                Font(boldFile, FontWeight.Bold)
-            )
-        } else {
-            FontFamily.SansSerif
-        }
-    } catch (_: Exception) {
-        FontFamily.SansSerif
-    }
-}
-
 object AndroidPlatformServices : PlatformCastBridge {
 
     private var appContext: Context? = null
     private var activityRef: WeakReference<Activity>? = null
     private var pdfBatchInvoker: ((onProgress: (Int, Int) -> Unit, onPageBatch: (title: String, pageNum: Int, text: String) -> Unit, onComplete: (String) -> Unit) -> Unit)? = null
     private var micRequester: (() -> Unit)? = null
-
-    fun getAppContextOrNull(): Context? = appContext
 
     private val _isServerRunning = MutableStateFlow(false)
     override val isServerRunning: StateFlow<Boolean> = _isServerRunning
@@ -123,6 +87,37 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     private var voskModel: Model? = null
     private var audioRecordJob: Job? = null
+
+    override fun getGurmukhiFontFamily(): FontFamily {
+        val ctx = appContext ?: return FontFamily.SansSerif
+        return try {
+            val assetList = ctx.assets.list("fonts")?.toSet().orEmpty()
+            val regFile = File(ctx.filesDir, "NotoSansGurmukhi-Regular.ttf")
+            val boldFile = File(ctx.filesDir, "NotoSansGurmukhi-Bold.ttf")
+
+            if ("NotoSansGurmukhi-Regular.ttf" in assetList && !regFile.exists()) {
+                ctx.assets.open("fonts/NotoSansGurmukhi-Regular.ttf").use { input ->
+                    regFile.outputStream().use { input.copyTo(it) }
+                }
+            }
+            if ("NotoSansGurmukhi-Bold.ttf" in assetList && !boldFile.exists()) {
+                ctx.assets.open("fonts/NotoSansGurmukhi-Bold.ttf").use { input ->
+                    boldFile.outputStream().use { input.copyTo(it) }
+                }
+            }
+
+            if (regFile.exists() && regFile.length() > 1024 && boldFile.exists() && boldFile.length() > 1024) {
+                FontFamily(
+                    Font(regFile, FontWeight.Normal),
+                    Font(boldFile, FontWeight.Bold)
+                )
+            } else {
+                FontFamily.SansSerif
+            }
+        } catch (_: Exception) {
+            FontFamily.SansSerif
+        }
+    }
 
     fun attachActivity(
         activity: Activity,
@@ -308,76 +303,72 @@ object AndroidPlatformServices : PlatformCastBridge {
         _voiceStatusMessage.value = "Listening stopped"
     }
 
-    /**
-     * Converts Devanagari acoustic phonemes from Vosk into Gurmukhi Unicode
-     * using single-code-unit Char mapping (safe from multi-char Nukta literals).
-     */
     private fun devanagariToGurmukhi(input: String): String {
         val cleaned = input
-            .replace("\u0916\u093C", "\u0A59") // ख़ -> ਖ਼
-            .replace("\u0917\u093C", "\u0A5A") // ग़ -> ਗ਼
-            .replace("\u091C\u093C", "\u0A5B") // ज़ -> ਜ਼
-            .replace("\u0921\u093C", "\u0A5C") // ड़ -> ੜ
-            .replace("\u0922\u093C", "\u0A5C") // ढ़ -> ੜ
-            .replace("\u092B\u093C", "\u0A5E") // फ़ -> ਫ਼
+            .replace("\u0916\u093C", "\u0A59")
+            .replace("\u0917\u093C", "\u0A5A")
+            .replace("\u091C\u093C", "\u0A5B")
+            .replace("\u0921\u093C", "\u0A5C")
+            .replace("\u0922\u093C", "\u0A5C")
+            .replace("\u092B\u093C", "\u0A5E")
 
         val sb = StringBuilder(cleaned.length)
         for (ch in cleaned) {
             val mapped = when (ch) {
-                '\u0905' -> '\u0A05' // अ -> ਅ
-                '\u0906' -> '\u0A06' // आ -> ਆ
-                '\u0907' -> '\u0A07' // इ -> ਇ
-                '\u0908' -> '\u0A08' // ई -> ਈ
-                '\u0909' -> '\u0A09' // उ -> ਉ
-                '\u090A' -> '\u0A0A' // ऊ -> ਊ
-                '\u090F' -> '\u0A0F' // ए -> ਏ
-                '\u0910' -> '\u0A10' // ऐ -> ਐ
-                '\u0913' -> '\u0A13' // ओ -> ਓ
-                '\u0914' -> '\u0A14' // औ -> ਔ
-                '\u0915' -> '\u0A15' // क -> ਕ
-                '\u0916' -> '\u0A16' // ख -> ਖ
-                '\u0917' -> '\u0A17' // ग -> ਗ
-                '\u0918' -> '\u0A18' // घ -> ਘ
-                '\u0919' -> '\u0A19' // ङ -> ਙ
-                '\u091A' -> '\u0A1A' // च -> ਚ
-                '\u091B' -> '\u0A1B' // छ -> ਛ
-                '\u091C' -> '\u0A1C' // ज -> ਜ
-                '\u091D' -> '\u0A1D' // झ -> ਝ
-                '\u091E' -> '\u0A1E' // ञ -> ਞ
-                '\u091F' -> '\u0A1F' // ट -> ਟ
-                '\u0920' -> '\u0A20' // ठ -> ਠ
-                '\u0921' -> '\u0A21' // ड -> ਡ
-                '\u0922' -> '\u0A22' // ढ -> ਢ
-                '\u0923' -> '\u0A23' // ण -> ਣ
-                '\u0924' -> '\u0A24' // त -> ਤ
-                '\u0925' -> '\u0A25' // थ -> ਥ
-                '\u0926' -> '\u0A26' // द -> ਦ
-                '\u0927' -> '\u0A27' // ध -> ਧ
-                '\u0928' -> '\u0A28' // न -> ਨ
-                '\u092A' -> '\u0A2A' // प -> ਪ
-                '\u092B' -> '\u0A2B' // फ -> ਫ
-                '\u092C' -> '\u0A2C' // ब -> ਬ
-                '\u092D' -> '\u0A2D' // भ -> ਭ
-                '\u092E' -> '\u0A2E' // म -> ਮ
-                '\u092F' -> '\u0A2F' // य -> ਯ
-                '\u0930' -> '\u0A30' // र -> ਰ
-                '\u0932', '\u0933' -> '\u0A32' // ल -> ਲ
-                '\u0935' -> '\u0A35' // व -> ਵ
-                '\u0936', '\u0937' -> '\u0A36' // श/ष -> ਸ਼
-                '\u0938' -> '\u0A38' // स -> ਸ
-                '\u0939' -> '\u0A39' // ह -> ਹ
-                '\u093E' -> '\u0A3E' // ा -> ਾ
-                '\u093F' -> '\u0A3F' // ि -> ਿ
-                '\u0940' -> '\u0A40' // ी -> ੀ
-                '\u0941' -> '\u0A41' // ु -> ੁ
-                '\u0942' -> '\u0A42' // ू -> ੂ
-                '\u0947' -> '\u0A47' // े -> ੇ
-                '\u0948' -> '\u0A48' // ै -> ੈ
-                '\u094B' -> '\u0A4B' // ो -> ੋ
-                '\u094C' -> '\u0A4C' // ौ -> ੌ
-                '\u0902' -> '\u0A02' // ं -> ਂ
-                '\u0901' -> '\u0A70' // ँ -> ੰ
-                '\u094D' -> '\u0A4D' // ् -> ੍
+                '\u0905' -> '\u0A05'
+                '\u0906' -> '\u0A06'
+                '\u0907' -> '\u0A07'
+                '\u0908' -> '\u0A08'
+                '\u0909' -> '\u0A09'
+                '\u090A' -> '\u0A0A'
+                '\u090F' -> '\u0A0F'
+                '\u0910' -> '\u0A10'
+                '\u0913' -> '\u0A13'
+                '\u0914' -> '\u0A14'
+                '\u0915' -> '\u0A15'
+                '\u0916' -> '\u0A16'
+                '\u0917' -> '\u0A17'
+                '\u0918' -> '\u0A18'
+                '\u0919' -> '\u0A19'
+                '\u091A' -> '\u0A1A'
+                '\u091B' -> '\u0A1B'
+                '\u091C' -> '\u0A1C'
+                '\u091D' -> '\u0A1D'
+                '\u091E' -> '\u0A1E'
+                '\u091F' -> '\u0A1F'
+                '\u0920' -> '\u0A20'
+                '\u0921' -> '\u0A21'
+                '\u0922' -> '\u0A22'
+                '\u0923' -> '\u0A23'
+                '\u0924' -> '\u0A24'
+                '\u0925' -> '\u0A25'
+                '\u0926' -> '\u0A26'
+                '\u0927' -> '\u0A27'
+                '\u0928' -> '\u0A28'
+                '\u092A' -> '\u0A2A'
+                '\u092B' -> '\u0A2B'
+                '\u092C' -> '\u0A2C'
+                '\u092D' -> '\u0A2D'
+                '\u092E' -> '\u0A2E'
+                '\u092F' -> '\u0A2F'
+                '\u0930' -> '\u0A30'
+                '\u0932', '\u0933' -> '\u0A32'
+                '\u0935' -> '\u0A35'
+                '\u0936', '\u0937' -> '\u0A36'
+                '\u0938' -> '\u0A38'
+                '\u0939' -> '\u0A39'
+                '\u093E' -> '\u0A3E'
+                '\u093F' -> '\u0A3F'
+                '\u0940' -> '\u0A40'
+                '\u0941' -> '\u0A41'
+                '\u0942' -> '\u0A42'
+                '\u0947' -> '\u0A47'
+                '\u0948' -> '\u0A48'
+                '\u094B' -> '\u0A4B'
+                '\u094C' -> '\u0A4C'
+                '\u0902' -> '\u0A02'
+                '\u0901' -> '\u0A70'
+                '\u094D' -> '\u0A4D'
                 else -> ch
             }
             sb.append(mapped)

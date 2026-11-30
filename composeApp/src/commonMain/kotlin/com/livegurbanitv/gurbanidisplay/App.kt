@@ -37,12 +37,16 @@ fun App() {
     LaunchedEffect(Unit) {
         castBridge.startLocalDisplayServer(8080)
         withContext(Dispatchers.Default) {
-            // 1. Load bundled verses.json (pure Unicode Gurmukhi + Transliteration + Translation)
-            val versesJson = castBridge.loadBundledVersesJson()
-            if (versesJson.isNotBlank()) {
-                searchEngine.loadFromVersesJson(versesJson)
+            val syncedJson = castBridge.loadPersistedVersesJson()
+            if (syncedJson.isNotBlank()) {
+                searchEngine.loadFromVersesJson(syncedJson)
+            } else {
+                val bundledJson = castBridge.loadBundledVersesJson()
+                if (bundledJson.isNotBlank()) {
+                    searchEngine.loadFromVersesJson(bundledJson)
+                }
             }
-            // 2. Restore any persisted custom PDF lines
+
             val savedPdf = castBridge.loadPersistedPdfCache()
             if (savedPdf.isNotBlank()) {
                 pdfAiEngine.restoreFromStorage(savedPdf)

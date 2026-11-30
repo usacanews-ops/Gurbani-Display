@@ -103,6 +103,23 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
     }
 
+    override fun savePersistedVersesJson(rawJson: String) {
+        val ctx = appContext ?: return
+        try {
+            File(ctx.filesDir, "synced_verses.json").writeText(rawJson, Charsets.UTF_8)
+        } catch (_: Exception) { }
+    }
+
+    override fun loadPersistedVersesJson(): String {
+        val ctx = appContext ?: return ""
+        return try {
+            val file = File(ctx.filesDir, "synced_verses.json")
+            if (file.exists()) file.readText(Charsets.UTF_8) else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     override fun getGurmukhiFontFamily(): FontFamily {
         val ctx = appContext ?: return FontFamily.SansSerif
         return try {

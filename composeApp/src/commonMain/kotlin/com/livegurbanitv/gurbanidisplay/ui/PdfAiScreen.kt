@@ -33,7 +33,6 @@ fun PdfAiScreen(
         pdfAiEngine.semanticSearch(aiQuery)
     }
 
-    // Sync UI state if background startup restore finished after screen opened
     LaunchedEffect(Unit) {
         indexedCount = pdfAiEngine.getIndexedCount()
         loadedDocName = pdfAiEngine.getLoadedDocTitle()

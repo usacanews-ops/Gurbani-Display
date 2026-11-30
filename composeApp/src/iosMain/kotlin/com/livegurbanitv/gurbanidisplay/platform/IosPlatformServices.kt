@@ -1,6 +1,5 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
-import androidx.compose.ui.text.font.FontFamily
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -8,8 +7,6 @@ import kotlinx.coroutines.flow.StateFlow
 import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationOpenSettingsURLString
-
-actual fun provideGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
 object IosPlatformServices : PlatformCastBridge {
     private val _isServerRunning = MutableStateFlow(false)

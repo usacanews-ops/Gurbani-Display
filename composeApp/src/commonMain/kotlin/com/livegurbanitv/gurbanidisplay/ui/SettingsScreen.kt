@@ -21,7 +21,9 @@ import io.ktor.client.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -37,8 +39,12 @@ fun SettingsScreen(
     val serverUrl by castBridge.serverUrl.collectAsState()
     val connectedCount by castBridge.connectedScreensCount.collectAsState()
 
-    var syncUrl by remember { mutableStateOf("https://www.searchgurbani.com/api/gurbani_sync.json") }
-    var syncStatus by remember { mutableStateOf("Offline Database Ready (${searchEngine.corpusSize()} pangtis loaded)") }
+    var syncUrl by remember {
+        mutableStateOf("https://raw.githubusercontent.com/opengranth/open-granth/main/site/data/verses.json")
+    }
+    var syncStatus by remember {
+        mutableStateOf("Offline Database Ready (${searchEngine.corpusSize()} pangtis loaded)")
+    }
     var isSyncing by remember { mutableStateOf(false) }
 
     Column(
@@ -50,6 +56,7 @@ fun SettingsScreen(
     ) {
         Text("TV Display, Languages & Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
 
+        // Card 1: Meaning Languages Selector (Max 3)
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("1. Meaning Languages on Screen (Max 3)", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
@@ -88,6 +95,7 @@ fun SettingsScreen(
             }
         }
 
+        // Card 2: Large Screen / Projector Link
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("2. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
@@ -121,11 +129,12 @@ fun SettingsScreen(
             }
         }
 
+        // Card 3: Offline Gurbani Database Sync (Supports both verses.json [...] and SyncManifest {...})
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("3. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                 Text(
-                    text = "App works 100% offline. Tap Sync only when you want to download new Bani updates.",
+                    text = "App works 100% offline. Tap Sync to download and save verses.json permanently on this phone.",
                     fontSize = 16.sp
                 )
                 OutlinedTextField(
@@ -139,17 +148,33 @@ fun SettingsScreen(
                     onClick = {
                         scope.launch {
                             isSyncing = true
-                            syncStatus = "Checking for updates..."
+                            syncStatus = "Downloading Gurbani database..."
                             try {
-                                val client = HttpClient(CIO)
-                                val body = client.get(syncUrl).bodyAsText()
-                                val json = Json { ignoreUnknownKeys = true }
-                                val manifest = json.decodeFromString<SyncManifest>(body)
-                                searchEngine.replaceCorpus(manifest.pangtis)
-                                syncStatus = "Synced v${manifest.version} (${manifest.pangtis.size} pangtis)"
-                                client.close()
+                                val loadedCount = withContext(Dispatchers.IO) {
+                                    val client = HttpClient(CIO)
+                                    val body = client.get(syncUrl.trim()).bodyAsText().trim()
+                                    client.close()
+
+                                    if (body.startsWith("[")) {
+                                        val count = searchEngine.loadFromVersesJson(body)
+                                        if (count > 0) {
+                                            castBridge.savePersistedVersesJson(body)
+                                        }
+                                        count
+                                    } else {
+                                        val json = Json { ignoreUnknownKeys = true; isLenient = true }
+                                        val manifest = json.decodeFromString<SyncManifest>(body)
+                                        searchEngine.replaceCorpus(manifest.pangtis)
+                                        manifest.pangtis.size
+                                    }
+                                }
+                                syncStatus = if (loadedCount > 0) {
+                                    "Synced & Saved! $loadedCount verses ready offline."
+                                } else {
+                                    "No verses found in JSON response."
+                                }
                             } catch (e: Exception) {
-                                syncStatus = "Offline mode active (Sync skipped: ${e.message ?: "No network"})"
+                                syncStatus = "Sync failed: ${e.message ?: "Check internet connection"}"
                             } finally {
                                 isSyncing = false
                             }

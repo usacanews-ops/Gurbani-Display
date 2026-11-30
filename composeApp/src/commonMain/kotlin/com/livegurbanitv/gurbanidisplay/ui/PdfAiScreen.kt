@@ -25,12 +25,18 @@ fun PdfAiScreen(
     onSelectPdfLine: (PdfIndexedLine) -> Unit
 ) {
     var indexedCount by remember { mutableStateOf(pdfAiEngine.getIndexedCount()) }
-    var loadedDocName by remember { mutableStateOf("No PDF loaded yet") }
+    var loadedDocName by remember { mutableStateOf(pdfAiEngine.getLoadedDocTitle()) }
     var isIndexing by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("") }
     var aiQuery by remember { mutableStateOf("") }
     val matches = remember(aiQuery, indexedCount) {
         pdfAiEngine.semanticSearch(aiQuery)
+    }
+
+    // Sync UI state if background startup restore finished after screen opened
+    LaunchedEffect(Unit) {
+        indexedCount = pdfAiEngine.getIndexedCount()
+        loadedDocName = pdfAiEngine.getLoadedDocTitle()
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -40,7 +46,7 @@ fun PdfAiScreen(
             color = NavyDeep
         )
         Text(
-            text = "Import any Gutka, Amrit Keertan, or custom Pothi PDF to search shabads offline (by voice or text).",
+            text = "Search by 1st letter of each word (e.g. ਮਜਪਭ) or full words. Uploaded PDFs stay saved automatically.",
             style = MaterialTheme.typography.bodyMedium
         )
         Spacer(Modifier.height(12.dp))
@@ -49,19 +55,29 @@ fun PdfAiScreen(
             onClick = {
                 isIndexing = true
                 progressText = "Opening PDF..."
+                var clearedForNewFile = false
                 castBridge.startStreamingPdfPicker(
                     onProgress = { cur, tot ->
                         progressText = "Indexing Page $cur of $tot..."
                         indexedCount = pdfAiEngine.getIndexedCount()
                     },
                     onPageExtracted = { title, pageNum, text ->
+                        if (!clearedForNewFile) {
+                            pdfAiEngine.clearIndex()
+                            clearedForNewFile = true
+                        }
                         pdfAiEngine.addSinglePage(title, pageNum, text)
                     },
-                    onComplete = { title ->
+                    onComplete = { _ ->
                         isIndexing = false
-                        loadedDocName = title
-                        indexedCount = pdfAiEngine.getIndexedCount()
-                        progressText = "Ready! $indexedCount lines searchable by Voice & Text."
+                        if (pdfAiEngine.getIndexedCount() > 0) {
+                            loadedDocName = pdfAiEngine.getLoadedDocTitle()
+                            indexedCount = pdfAiEngine.getIndexedCount()
+                            progressText = "Saved! $indexedCount lines ready (persisted offline)."
+                            castBridge.savePersistedPdfCache(pdfAiEngine.serializeToStorage())
+                        } else {
+                            progressText = "No text extracted."
+                        }
                     }
                 )
             },
@@ -72,7 +88,7 @@ fun PdfAiScreen(
             Icon(Icons.Default.PictureAsPdf, contentDescription = "Import PDF")
             Spacer(Modifier.width(10.dp))
             Text(
-                text = if (isIndexing) progressText else "Select PDF File (Offline AI Index)",
+                text = if (isIndexing) progressText else "Upload / Replace PDF File",
                 fontSize = 17.sp
             )
         }
@@ -85,7 +101,7 @@ fun PdfAiScreen(
         Spacer(Modifier.height(8.dp))
         Text(
             text = if (progressText.isNotBlank() && !isIndexing) "$loadedDocName • $progressText"
-            else "Loaded: $loadedDocName ($indexedCount lines indexed)",
+            else "Saved in Memory: $loadedDocName ($indexedCount lines)",
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = SaffronPrimary
@@ -97,7 +113,7 @@ fun PdfAiScreen(
             onValueChange = { aiQuery = it },
             modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp),
             textStyle = LocalTextStyle.current.copy(fontSize = 20.sp),
-            placeholder = { Text("Search meaning, words, or initials in PDF...", fontSize = 18.sp) },
+            placeholder = { Text("Type 1st letters (ਮਜਪਭ) or words...", fontSize = 18.sp) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = "AI Search") },
             shape = RoundedCornerShape(14.dp),
             singleLine = true
@@ -122,7 +138,7 @@ fun PdfAiScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "${line.docTitle} • Page ${line.pageNumber} • AI Match ${(score * 100).toInt()}%",
+                            text = "${line.docTitle} • Page ${line.pageNumber} • Match ${(score * 100).toInt()}%",
                             fontSize = 14.sp,
                             color = SaffronPrimary,
                             fontWeight = FontWeight.SemiBold

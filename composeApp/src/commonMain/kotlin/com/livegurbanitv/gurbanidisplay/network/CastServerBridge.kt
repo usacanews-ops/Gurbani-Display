@@ -17,6 +17,8 @@ interface PlatformCastBridge {
 
     fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
+    fun loadBundledVersesJson(): String = ""
+
     fun startLocalDisplayServer(port: Int = 8080)
     fun stopLocalDisplayServer()
     fun broadcastPangti(payload: BroadcastPayload)
@@ -28,13 +30,6 @@ interface PlatformCastBridge {
         onPageExtracted: (title: String, pageNum: Int, text: String) -> Unit,
         onComplete: (title: String) -> Unit
     ) {
-    }
-
-    fun extractEmbeddedDarpanPdf(
-        onEntryExtracted: (docTitle: String, pageNum: Int, gurmukhi: String, pronunciation: String, meaning: String) -> Unit,
-        onComplete: () -> Unit
-    ) {
-        onComplete()
     }
 
     fun downloadOfflineVoiceModel() {}

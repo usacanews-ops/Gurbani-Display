@@ -16,6 +16,8 @@ import com.livegurbanitv.gurbanidisplay.network.providePlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.ui.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -28,9 +30,18 @@ fun App() {
     var activeTab by remember { mutableStateOf(0) }
     var activeShabad by remember { mutableStateOf<Shabad?>(null) }
     var selectedLineId by remember { mutableStateOf<Long?>(null) }
+    var selectedMeaningLanguages by remember {
+        mutableStateOf(castBridge.loadSelectedMeaningLanguages())
+    }
 
     LaunchedEffect(Unit) {
         castBridge.startLocalDisplayServer(8080)
+        withContext(Dispatchers.Default) {
+            val savedPdf = castBridge.loadPersistedPdfCache()
+            if (savedPdf.isNotBlank()) {
+                pdfAiEngine.restoreFromStorage(savedPdf)
+            }
+        }
     }
 
     LiveGurbaniTheme {
@@ -106,8 +117,7 @@ fun App() {
                                     PdfIndexedLine(
                                         docTitle = pangti.source,
                                         pageNumber = pangti.ang,
-                                        text = pangti.gurmukhi,
-                                        normalizedTokens = emptyList()
+                                        text = pangti.gurmukhi
                                     )
                                 )
                                 activeShabad = pdfShabad
@@ -123,12 +133,18 @@ fun App() {
                                 selectedLineId = pangti.id
                             }
 
+                            val orderedMeanings = selectedMeaningLanguages
+                                .take(3)
+                                .map { code -> pangti.getMeaningFor(code) }
+                                .filter { it.isNotBlank() }
+
                             if (autoProject) {
                                 castBridge.broadcastPangti(
                                     BroadcastPayload(
                                         gurmukhi = pangti.gurmukhi,
                                         transliteration = pangti.transliteration,
-                                        translation = pangti.englishTranslation,
+                                        translation = orderedMeanings.joinToString("\n"),
+                                        orderedMeanings = orderedMeanings,
                                         sourceInfo = "${pangti.source} • Ang/Page ${pangti.ang}"
                                     )
                                 )
@@ -148,6 +164,7 @@ fun App() {
                     2 -> LiveStageScreen(
                         shabad = activeShabad,
                         initialLineId = selectedLineId,
+                        selectedMeaningLanguages = selectedMeaningLanguages,
                         castBridge = castBridge
                     )
                     3 -> PdfAiScreen(
@@ -162,6 +179,11 @@ fun App() {
                     )
                     4 -> SettingsScreen(
                         searchEngine = searchEngine,
+                        selectedLanguages = selectedMeaningLanguages,
+                        onLanguagesChanged = { updated ->
+                            selectedMeaningLanguages = updated
+                            castBridge.saveSelectedMeaningLanguages(updated)
+                        },
                         castBridge = castBridge
                     )
                 }

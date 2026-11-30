@@ -1,7 +1,9 @@
 package com.livegurbanitv.gurbanidisplay.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Sync
@@ -11,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.livegurbanitv.gurbanidisplay.model.SUPPORTED_MEANING_LANGUAGES
 import com.livegurbanitv.gurbanidisplay.model.SyncManifest
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
@@ -21,9 +24,12 @@ import io.ktor.client.statement.*
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     searchEngine: GurbaniSearchEngine,
+    selectedLanguages: List<String>,
+    onLanguagesChanged: (List<String>) -> Unit,
     castBridge: PlatformCastBridge
 ) {
     val scope = rememberCoroutineScope()
@@ -36,14 +42,55 @@ fun SettingsScreen(
     var isSyncing by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("TV Connection & Database Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
+        Text("TV Display, Languages & Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
 
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("1. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text("1. Meaning Languages on Screen (Max 3)", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text(
+                    text = "Shows Gurmukhi line first, followed by your selected meaning languages (${selectedLanguages.size}/3 selected):",
+                    fontSize = 15.sp
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SUPPORTED_MEANING_LANGUAGES.forEach { lang ->
+                        val isSelected = lang.code in selectedLanguages
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                val updated = if (isSelected) {
+                                    selectedLanguages - lang.code
+                                } else if (selectedLanguages.size < 3) {
+                                    selectedLanguages + lang.code
+                                } else {
+                                    selectedLanguages
+                                }
+                                onLanguagesChanged(updated)
+                            },
+                            label = {
+                                Text(
+                                    text = lang.label,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.padding(vertical = 4.dp)
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("2. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                 Text(
                     text = if (isServerRunning)
                         "Active! Open this address on the Projector PC or Smart TV browser:\n$serverUrl\nConnected Screens: $connectedCount"
@@ -76,7 +123,7 @@ fun SettingsScreen(
 
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("2. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text("3. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                 Text(
                     text = "App works 100% offline. Tap Sync only when you want to download new Bani updates.",
                     fontSize = 16.sp

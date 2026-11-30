@@ -37,20 +37,15 @@ fun App() {
     LaunchedEffect(Unit) {
         castBridge.startLocalDisplayServer(8080)
         withContext(Dispatchers.Default) {
+            // 1. Load bundled verses.json (pure Unicode Gurmukhi + Transliteration + Translation)
+            val versesJson = castBridge.loadBundledVersesJson()
+            if (versesJson.isNotBlank()) {
+                searchEngine.loadFromVersesJson(versesJson)
+            }
+            // 2. Restore any persisted custom PDF lines
             val savedPdf = castBridge.loadPersistedPdfCache()
             if (savedPdf.isNotBlank()) {
                 pdfAiEngine.restoreFromStorage(savedPdf)
-            } else {
-                castBridge.extractEmbeddedDarpanPdf(
-                    onEntryExtracted = { title, pageNum, gurmukhi, pron, mean ->
-                        pdfAiEngine.addStructuredEntry(title, pageNum, gurmukhi, pron, mean)
-                    },
-                    onComplete = {
-                        if (pdfAiEngine.getIndexedCount() > 0) {
-                            castBridge.savePersistedPdfCache(pdfAiEngine.serializeToStorage())
-                        }
-                    }
-                )
             }
         }
     }
@@ -105,7 +100,7 @@ fun App() {
                         selected = activeTab == 3,
                         onClick = { activeTab = 3 },
                         icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = "PDF AI", modifier = Modifier.size(26.dp)) },
-                        label = { Text("Darpan PDF", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
+                        label = { Text("PDF AI", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
                     )
                     NavigationBarItem(
                         selected = activeTab == 4,
@@ -136,13 +131,8 @@ fun App() {
                                 activeShabad = pdfShabad
                                 selectedLineId = mainId
                             } else {
-                                activeShabad = searchEngine.getShabadById(pangti.shabadId) ?: Shabad(
-                                    shabadId = pangti.shabadId,
-                                    ang = pangti.ang,
-                                    source = pangti.source,
-                                    raag = pangti.raag,
-                                    lines = listOf(pangti)
-                                )
+                                activeShabad = searchEngine.getShabadWindowAroundVerse(pangti.id)
+                                    ?: searchEngine.getShabadById(pangti.shabadId)
                                 selectedLineId = pangti.id
                             }
 
@@ -158,7 +148,7 @@ fun App() {
                                         transliteration = pangti.transliteration,
                                         translation = orderedMeanings.joinToString("\n"),
                                         orderedMeanings = orderedMeanings,
-                                        sourceInfo = "${pangti.source} • Ang/Page ${pangti.ang}"
+                                        sourceInfo = "${pangti.source} • Ang ${pangti.ang}"
                                     )
                                 )
                             } else {
@@ -169,7 +159,8 @@ fun App() {
                     1 -> SearchScreen(
                         searchEngine = searchEngine,
                         onPangtiSelected = { pangti ->
-                            activeShabad = searchEngine.getShabadById(pangti.shabadId)
+                            activeShabad = searchEngine.getShabadWindowAroundVerse(pangti.id)
+                                ?: searchEngine.getShabadById(pangti.shabadId)
                             selectedLineId = pangti.id
                             activeTab = 2
                         }

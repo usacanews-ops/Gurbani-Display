@@ -4,11 +4,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.livegurbanitv.gurbanidisplay.network.providePlatformCastBridge
 
 val SaffronPrimary = Color(0xFFD96B00)
 val NavyDeep = Color(0xFF0F2942)
@@ -26,11 +27,9 @@ private val AppColorScheme = lightColorScheme(
     onSurface = Color(0xFF111827)
 )
 
-expect fun provideGurmukhiFontFamily(): FontFamily
-
 @Composable
 fun LiveGurbaniTheme(content: @Composable () -> Unit) {
-    val gurmukhiFamily = provideGurmukhiFontFamily()
+    val gurmukhiFamily = remember { providePlatformCastBridge().getGurmukhiFontFamily() }
     val typography = Typography(
         headlineMedium = TextStyle(fontFamily = gurmukhiFamily, fontSize = 26.sp, fontWeight = FontWeight.Bold, lineHeight = 36.sp),
         titleLarge = TextStyle(fontFamily = gurmukhiFamily, fontSize = 22.sp, fontWeight = FontWeight.Bold, lineHeight = 32.sp),

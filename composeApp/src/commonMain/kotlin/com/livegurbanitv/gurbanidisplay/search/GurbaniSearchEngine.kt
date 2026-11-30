@@ -82,7 +82,6 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
                         p.copy(
                             id = runningId++,
                             gurmukhi = seg,
-                            // Attach translations to the first segment of a split line
                             punjabiTranslation = if (idx == 0) p.punjabiTranslation else "",
                             englishTranslation = if (idx == 0) p.englishTranslation else "",
                             meanings = if (idx == 0) p.meanings else emptyMap(),

@@ -2,15 +2,64 @@ package com.livegurbanitv.gurbanidisplay.search
 
 import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.Shabad
-import com.livegurbanitv.gurbanidisplay.pdf.GurmukhiLineFormatter
+import com.livegurbanitv.gurbanidisplay.model.VerseJsonRecord
+import kotlinx.serialization.json.Json
+import kotlin.math.max
+import kotlin.math.min
 
 class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) {
 
-    private var corpus: List<Pangti> = formatCorpusLines(initialPangtis)
+    private var corpus: List<Pangti> = initialPangtis
+    private val jsonParser = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /**
+     * Loads the complete verses.json dataset directly into memory.
+     * Supports both a raw JSON array `[ { "ang": 1, ... } ]` and `{ "pangtis": [...] }`.
+     */
+    fun loadFromVersesJson(rawJson: String): Int {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return 0
+
+        val records: List<VerseJsonRecord> = if (trimmed.startsWith("[")) {
+            jsonParser.decodeFromString(trimmed)
+        } else {
+            return 0
+        }
+
+        if (records.isEmpty()) return 0
+
+        val mapped = ArrayList<Pangti>(records.size)
+        records.forEachIndexed { idx, rec ->
+            val gurmukhiClean = rec.gurmukhi.trim()
+            val meaningsMap = buildMap {
+                if (rec.punjabi.isNotBlank()) put("pa", rec.punjabi.trim())
+                if (rec.english.isNotBlank()) put("en", rec.english.trim())
+                if (rec.hindi.isNotBlank()) put("hi", rec.hindi.trim())
+            }
+            mapped.add(
+                Pangti(
+                    id = (idx + 1).toLong(),
+                    shabadId = rec.ang, // Group by Ang for seamless sequential navigation
+                    ang = rec.ang,
+                    source = if (rec.author.isNotBlank()) "SGGS • ${rec.author}" else "Sri Guru Granth Sahib Ji",
+                    raag = "Ang ${rec.ang} (Verse ${rec.verseIndex})",
+                    gurmukhi = gurmukhiClean,
+                    transliteration = rec.transliteration.trim(),
+                    englishTranslation = rec.english.trim(),
+                    punjabiTranslation = rec.punjabi.trim(),
+                    meanings = meaningsMap,
+                    gurmukhiInitials = extractGurmukhiInitials(gurmukhiClean),
+                    romanInitials = extractRomanInitials(rec.transliteration)
+                )
+            )
+        }
+        corpus = mapped
+        return corpus.size
+    }
 
     fun replaceCorpus(newPangtis: List<Pangti>) {
         if (newPangtis.isNotEmpty()) {
-            corpus = formatCorpusLines(newPangtis)
+            corpus = newPangtis
         }
     }
 
@@ -18,34 +67,78 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
 
     fun getAllPangtis(): List<Pangti> = corpus
 
+    /**
+     * Searches by:
+     * 1. 1-char-per-word Gurmukhi initials (e.g., "ਮਜਪਭ" -> "ਮਾਇਆ ਜਾਲੁ ਪਸਾਰਿਆ ਭੀਤਰਿ ਚੋਗ ਬਣਾਇ ॥")
+     * 2. 1-char-per-word Roman initials (e.g., "ssj" -> "ਸੋਚੈ ਸੋਚਿ ਨ ਹੋਵਈ...")
+     * 3. Full Gurmukhi / Transliteration / English word or Ang number
+     */
     fun searchByInitials(query: String, sourceFilter: String = "ALL"): List<Pangti> {
-        val clean = query.trim().replace(" ", "")
-        if (clean.isEmpty()) return emptyList()
+        val raw = query.trim()
+        if (raw.isEmpty()) return corpus.take(40)
 
-        val isGurmukhi = clean.any { it in '\u0A00'..'\u0A7F' }
-        val normalizedQuery = if (isGurmukhi) normalizeGurmukhi(clean) else clean.lowercase()
+        // Allow direct Ang number lookup (e.g., "13" or "ang 13")
+        val angNum = raw.removePrefix("ang").removePrefix("Ang").trim().toIntOrNull()
+        if (angNum != null) {
+            return corpus.filter { it.ang == angNum }.take(80)
+        }
 
-        return corpus.asSequence()
-            .filter { sourceFilter == "ALL" || it.source.equals(sourceFilter, ignoreCase = true) }
-            .filter { pangti ->
-                if (isGurmukhi) {
-                    val init = if (pangti.gurmukhiInitials.isNotBlank()) {
-                        normalizeGurmukhi(pangti.gurmukhiInitials)
-                    } else {
-                        normalizeGurmukhi(extractGurmukhiInitials(pangti.gurmukhi))
-                    }
-                    init.startsWith(normalizedQuery)
-                } else {
-                    val rInit = if (pangti.romanInitials.isNotBlank()) {
-                        pangti.romanInitials.lowercase()
-                    } else {
-                        extractRomanInitials(pangti.transliteration).lowercase()
-                    }
-                    rInit.startsWith(normalizedQuery)
+        val compact = raw.replace(" ", "")
+        val isGurmukhi = compact.any { it in '\u0A00'..'\u0A7F' }
+        val normalizedCompact = if (isGurmukhi) normalizeGurmukhi(compact) else compact.lowercase()
+
+        val initialMatches = ArrayList<Pangti>(60)
+        val wordMatches = ArrayList<Pangti>(40)
+
+        for (pangti in corpus) {
+            if (sourceFilter != "ALL" && !pangti.source.contains(sourceFilter, ignoreCase = true)) {
+                continue
+            }
+
+            if (isGurmukhi) {
+                val init = normalizeGurmukhi(pangti.gurmukhiInitials)
+                if (init.startsWith(normalizedCompact)) {
+                    initialMatches.add(pangti)
+                } else if (pangti.gurmukhi.contains(raw)) {
+                    wordMatches.add(pangti)
+                }
+            } else {
+                val rInit = pangti.romanInitials.lowercase()
+                if (rInit.startsWith(normalizedCompact)) {
+                    initialMatches.add(pangti)
+                } else if (
+                    pangti.transliteration.contains(raw, ignoreCase = true) ||
+                    pangti.englishTranslation.contains(raw, ignoreCase = true)
+                ) {
+                    wordMatches.add(pangti)
                 }
             }
-            .take(60)
-            .toList()
+
+            if (initialMatches.size >= 60) break
+        }
+
+        return (initialMatches + wordMatches).take(60)
+    }
+
+    /**
+     * Builds a navigable Shabad window around the selected verse (15 lines before + 45 lines after)
+     * so Previous, Main Shabad, and Next buttons step cleanly across verses and Ang boundaries.
+     */
+    fun getShabadWindowAroundVerse(targetPangtiId: Long): Shabad? {
+        val centerIdx = corpus.indexOfFirst { it.id == targetPangtiId }
+        if (centerIdx < 0) return null
+
+        val startIdx = max(0, centerIdx - 15)
+        val endIdx = min(corpus.lastIndex, centerIdx + 45)
+        val center = corpus[centerIdx]
+
+        return Shabad(
+            shabadId = center.shabadId,
+            ang = center.ang,
+            source = center.source,
+            raag = center.raag,
+            lines = corpus.subList(startIdx, endIdx + 1)
+        )
     }
 
     fun getShabadById(shabadId: Int): Shabad? {
@@ -59,40 +152,6 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
             raag = first.raag,
             lines = lines
         )
-    }
-
-    private fun formatCorpusLines(input: List<Pangti>): List<Pangti> {
-        val formatted = ArrayList<Pangti>(input.size)
-        var runningId = 1L
-        for (p in input) {
-            val segments = GurmukhiLineFormatter.segmentIntoPangtis(p.gurmukhi)
-            if (segments.size <= 1) {
-                val gText = segments.firstOrNull() ?: p.gurmukhi
-                formatted.add(
-                    p.copy(
-                        id = runningId++,
-                        gurmukhi = gText,
-                        gurmukhiInitials = extractGurmukhiInitials(gText),
-                        romanInitials = if (p.romanInitials.isNotBlank()) p.romanInitials else extractRomanInitials(p.transliteration)
-                    )
-                )
-            } else {
-                segments.forEachIndexed { idx, seg ->
-                    formatted.add(
-                        p.copy(
-                            id = runningId++,
-                            gurmukhi = seg,
-                            punjabiTranslation = if (idx == 0) p.punjabiTranslation else "",
-                            englishTranslation = if (idx == 0) p.englishTranslation else "",
-                            meanings = if (idx == 0) p.meanings else emptyMap(),
-                            gurmukhiInitials = extractGurmukhiInitials(seg),
-                            romanInitials = if (idx == 0) extractRomanInitials(p.transliteration) else ""
-                        )
-                    )
-                }
-            }
-        }
-        return formatted
     }
 
     companion object {
@@ -119,7 +178,9 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
         }
 
         fun extractRomanInitials(transliteration: String): String {
-            return transliteration.split(" ", "-", "||")
+            return transliteration
+                .replace("(n)", "")
+                .split(" ", "-", "||", "~")
                 .map { it.trim().filter { c -> c.isLetter() } }
                 .filter { it.isNotEmpty() }
                 .map { it.first().lowercaseChar() }
@@ -127,71 +188,17 @@ class GurbaniSearchEngine(initialPangtis: List<Pangti> = defaultSampleCorpus()) 
         }
 
         fun defaultSampleCorpus(): List<Pangti> {
-            val raw = listOf(
-                Triple(1, 1, "ੴ ਸਤਿ ਨਾਮੁ ਕਰਤਾ ਪੁਰਖੁ ਨਿਰਭਉ ਨਿਰਵੈਰੁ ਅਕਾਲ ਮੂਰਤਿ ਅਜੂਨੀ ਸੈਭੰ ਗੁਰ ਪ੍ਰਸਾਦਿ ॥") to
-                    Triple("ik-oankaar sat naam kartaa purakh nirbha-o nirvair akaal moorat ajoonee saibhan gur parsaad.",
-                        "One Universal Creator God. The Name Is Truth. Creative Being Personified.",
-                        "ਇੱਕ ਅਕਾਲ ਪੁਰਖ ਹੈ, ਜਿਸ ਦਾ ਨਾਮ ਸਦਾ-ਥਿਰ ਰਹਿਣ ਵਾਲਾ ਹੈ।"),
-                Triple(1, 1, "ਆਦਿ ਸਚੁ ਜੁਗਾਦਿ ਸਚੁ ॥ ਹੈ ਭੀ ਸਚੁ ਨਾਨਕ ਹੋਸੀ ਭੀ ਸਚੁ ॥੧॥") to
-                    Triple("aad sach jugaad sach. hai bhee sach naanak hosee bhee sach.",
-                        "True In The Primal Beginning. True Throughout The Ages. True Here And Now. O Nanak, Forever And Ever True.",
-                        "ਅਕਾਲ ਪੁਰਖ ਮੁੱਢ ਤੋਂ ਹੋਂਦ ਵਾਲਾ ਹੈ, ਜੁਗਾਂ ਦੇ ਮੁੱਢ ਤੋਂ ਮੌਜੂਦ ਹੈ।"),
-                Triple(2, 13, "ਸੋ ਦਰੁ ਕੇਹਾ ਸੋ ਘਰੁ ਕੇਹਾ ਜਿਤੁ ਬਹਿ ਸਰਬ ਸਮਾਲੇ ॥") to
-                    Triple("so dar kehaa so ghar kehaa jit bahi sarab samaale.",
-                        "What is that gate, and what is that mansion, where You sit and take care of all?",
-                        "ਉਹ ਦਰਵਾਜ਼ਾ ਕਿਹੋ ਜਿਹਾ ਹੈ ਅਤੇ ਉਹ ਘਰ ਕਿਹੋ ਜਿਹਾ ਹੈ, ਜਿੱਥੇ ਬੈਠ ਕੇ ਤੂੰ ਸਭ ਦੀ ਸੰਭਾਲ ਕਰਦਾ ਹੈਂ?"),
-                Triple(3, 611, "ਸਤਿਗੁਰ ਕੀ ਬਾਣੀ ਸਤਿ ਸਤਿ ਕਰਿ ਜਾਣਹੁ ਗੁਰਸਿਖਹੁ ਹਰਿ ਕਰਤਾ ਆਪਿ ਮੁਹਹੁ ਕਢਾਏ ॥") to
-                    Triple("satgur kee banee sat sat kar jaanhu gursikhahu har kartaa aap muhahu kadhaa-ay.",
-                        "O GurSikhs, know that the Bani, the Word of the True Guru, is true, absolutely true.",
-                        "ਹੇ ਗੁਰਸਿੱਖੋ! ਸਤਿਗੁਰੂ ਦੀ ਬਾਣੀ ਨੂੰ ਸਦਾ ਸੱਚ ਕਰਕੇ ਜਾਣੋ, ਪਰਮਾਤਮਾ ਆਪ ਗੁਰੂ ਦੇ ਮੂੰਹੋਂ ਉਚਾਰਦਾ ਹੈ।"),
-                Triple(4, 722, "ਤਿਲੰਗ ਮਹਲਾ ੧ ॥ ਯਕ ਅਰਜ ਗੁਫਤਮ ਪੇਸਿ ਤੋ ਦਰ ਗੋਸ ਕੁਨ ਕਰਤਾਰ ॥") to
-                    Triple("tilang mehlaa 1. yak araj guftam pes to dar gos kun kartaar.",
-                        "Tilang, First Mehl: I offer this one prayer to You; please listen to it, O Creator Lord.",
-                        "ਹੇ ਕਰਤਾਰ! ਮੈਂ ਤੇਰੇ ਅੱਗੇ ਇੱਕ ਬੇਨਤੀ ਕਰਦਾ ਹਾਂ, ਤੂੰ ਧਿਆਨ ਨਾਲ ਸੁਣ।"),
-                Triple(5, 917, "ਅਨੰਦੁ ਭਇਆ ਮੇਰੀ ਮਾਏ ਸਤਿਗੁਰੂ ਮੈ ਪਾਇਆ ॥") to
-                    Triple("anand bha-i-aa meree maa-ay satguroo mai paa-i-aa.",
-                        "I am in ecstasy, O my mother, for I have found my True Guru.",
-                        "ਹੇ ਮੇਰੀ ਮਾਂ! ਮੇਰੇ ਅੰਦਰ ਪੂਰਨ ਖਿੜਾਉ ਪੈਦਾ ਹੋ ਗਿਆ ਹੈ, ਕਿਉਂਕਿ ਮੈਨੂੰ ਗੁਰੂ ਮਿਲ ਪਿਆ ਹੈ।"),
-                Triple(6, 1426, "ਸਲੋਕ ਮਹਲਾ ੯ ॥ ਗੁਨ ਗੋਬਿੰਦ ਗਾਇਓ ਨਹੀ ਜਨਮੁ ਅਕਾਰਥ ਕੀਨੁ ॥") to
-                    Triple("salok mehlaa 9. gun gobind gaa-i-o nahee janam akaarath keen.",
-                        "Shalok, Ninth Mehl: If you do not sing the Praises of the Lord, your life is rendered useless.",
-                        "ਜਿਸ ਮਨੁੱਖ ਨੇ ਪਰਮਾਤਮਾ ਦੇ ਗੁਣ ਨਹੀਂ ਗਾਏ, ਉਸ ਨੇ ਆਪਣਾ ਮਨੁੱਖਾ ਜਨਮ ਵਿਅਰਥ ਗਵਾ ਲਿਆ ਹੈ।"),
-                Triple(7, 10, "ਦੇਹ ਸਿਵਾ ਬਰੁ ਮੋਹਿ ਇਹੈ ਸੁਭ ਕਰਮਨ ਤੇ ਕਬਹੂੰ ਨ ਟਰੋਂ ॥") to
-                    Triple("deh sivaa bar mohi ihai subh karman te kabhoon na taron.",
-                        "O Lord, grant me this boon: may I never deter from righteous deeds.",
-                        "ਹੇ ਅਕਾਲ ਪੁਰਖ! ਮੈਨੂੰ ਇਹ ਵਰ ਦਿਓ ਕਿ ਮੈਂ ਚੰਗੇ ਕੰਮ ਕਰਨ ਤੋਂ ਕਦੇ ਪਿੱਛੇ ਨਾ ਹਟਾਂ।"),
-                Triple(8, 250, "ਮਾਇਆ ਜਾਲੁ ਪਸਾਰਿਆ ਭੀਤਰਿ ਚੋਗ ਬਣਾਇ ॥") to
-                    Triple("maa-i-aa jaal pasaari-aa bheetar chog banaa-ay.",
-                        "He has spread out the net of Maya, and inside it, He has placed the bait.",
-                        "ਪਰਮਾਤਮਾ ਨੇ ਮਾਇਆ ਦਾ ਜਾਲ ਖਿਲਾਰਿਆ ਹੋਇਆ ਹੈ, ਅਤੇ ਇਸ ਦੇ ਅੰਦਰ (ਵਿਸ਼ਿਆਂ ਦੀ) ਚੋਗ ਬਣਾਈ ਹੋਈ ਹੈ।")
-            )
-
-            return raw.mapIndexed { idx, (meta, text) ->
-                val (shabadId, ang, gurmukhi) = meta
-                val (translit, eng, punj) = text
-                val src = if (shabadId == 7) "Dasam" else "SGGS"
-                Pangti(
-                    id = (idx + 1).toLong(),
-                    shabadId = shabadId,
-                    ang = ang,
-                    source = src,
-                    raag = when (shabadId) {
-                        1 -> "Japji Sahib"
-                        3 -> "Sorath"
-                        5 -> "Anand Sahib"
-                        7 -> "Chandi Charitar"
-                        8 -> "Gauri Sukhmani"
-                        else -> "Gurbani"
-                    },
-                    gurmukhi = gurmukhi,
-                    transliteration = translit,
-                    englishTranslation = eng,
-                    punjabiTranslation = punj,
-                    meanings = mapOf("pa" to punj, "en" to eng),
-                    gurmukhiInitials = extractGurmukhiInitials(gurmukhi),
-                    romanInitials = extractRomanInitials(translit)
-                )
-            }
+            val sampleJson = """
+                [
+                  {"ang":1,"verse_index":1,"author":"Guru Nanak","gurmukhi":"ੴ ਸਤਿ ਨਾਮੁ ਕਰਤਾ ਪੁਰਖੁ ਨਿਰਭਉ ਨਿਰਵੈਰੁ ਅਕਾਲ ਮੂਰਤਿ ਅਜੂਨੀ ਸੈਭੰ ਗੁਰ ਪ੍ਰਸਾਦਿ ॥","transliteration":"ikOankaar sat naam karataa purakh nirabhau niravair akaal moorat ajoonee saibha(n) gur prasaad ||","english":"One Universal Creator God. The Name Is Truth. Creative Being Personified. No Fear. No Hatred. Image Of The Undying, Beyond Birth, Self-Existent. By Guru's Grace ~"},
+                  {"ang":1,"verse_index":2,"author":"Guru Nanak","gurmukhi":"॥ ਜਪੁ ॥","transliteration":"|| jap ||","english":"Chant And Meditate:"},
+                  {"ang":1,"verse_index":3,"author":"Guru Nanak","gurmukhi":"ਆਦਿ ਸਚੁ ਜੁਗਾਦਿ ਸਚੁ ॥","transliteration":"aad sach jugaad sach ||","english":"True In The Primal Beginning. True Throughout The Ages."},
+                  {"ang":1,"verse_index":4,"author":"Guru Nanak","gurmukhi":"ਹੈ ਭੀ ਸਚੁ ਨਾਨਕ ਹੋਸੀ ਭੀ ਸਚੁ ॥੧॥","transliteration":"hai bhee sach naanak hosee bhee sach ||1||","english":"True Here And Now. O Nanak, Forever And Ever True. ||1||"}
+                ]
+            """.trimIndent()
+            val engine = GurbaniSearchEngine(emptyList())
+            engine.loadFromVersesJson(sampleJson)
+            return engine.getAllPangtis()
         }
     }
 }

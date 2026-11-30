@@ -11,13 +11,22 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 
 class MainActivity : ComponentActivity() {
 
-    private var pendingPdfCallback: ((String, List<String>) -> Unit)? = null
+    private var onPdfProgress: ((Int, Int) -> Unit)? = null
+    private var onPdfPage: ((String, Int, String) -> Unit)? = null
+    private var onPdfComplete: ((String) -> Unit)? = null
 
     private val pdfPickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             if (uri != null) {
-                val (title, pages) = AndroidPlatformServices.extractPdfFromUri(this, uri)
-                pendingPdfCallback?.invoke(title, pages)
+                AndroidPlatformServices.streamPdfFromUri(
+                    context = this,
+                    uri = uri,
+                    onProgress = { cur, tot -> onPdfProgress?.invoke(cur, tot) },
+                    onPageExtracted = { title, page, text -> onPdfPage?.invoke(title, page, text) },
+                    onComplete = { title -> onPdfComplete?.invoke(title) }
+                )
+            } else {
+                onPdfComplete?.invoke("No PDF selected")
             }
         }
 
@@ -34,8 +43,10 @@ class MainActivity : ComponentActivity() {
 
         AndroidPlatformServices.attachActivity(
             activity = this,
-            launchPicker = { callback ->
-                pendingPdfCallback = callback
+            launchPicker = { progressCb, pageCb, completeCb ->
+                onPdfProgress = progressCb
+                onPdfPage = pageCb
+                onPdfComplete = completeCb
                 pdfPickerLauncher.launch(arrayOf("application/pdf"))
             },
             requestMic = {

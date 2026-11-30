@@ -17,9 +17,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
+import com.livegurbanitv.gurbanidisplay.pdf.GurmukhiLineFormatter
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.cio.*
@@ -45,6 +47,7 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URL
+import java.text.Normalizer
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.zip.ZipInputStream
 import kotlin.time.Duration.Companion.seconds
@@ -141,6 +144,133 @@ object AndroidPlatformServices : PlatformCastBridge {
         _isOfflineVoiceModelReady.value = modelDir.exists() && (modelDir.listFiles()?.isNotEmpty() == true)
     }
 
+    /**
+     * Parses the embedded SriGuruGranthSahibJiDarpanEnglish.pdf from assets,
+     * grouping Red (Gurmukhi), Black (Pronunciation), and Blue (Meaning) lines.
+     */
+    override fun extractEmbeddedDarpanPdf(
+        onEntryExtracted: (docTitle: String, pageNum: Int, gurmukhi: String, pronunciation: String, meaning: String) -> Unit,
+        onComplete: () -> Unit
+    ) {
+        val ctx = appContext ?: run {
+            onComplete()
+            return
+        }
+        try {
+            val assets = ctx.assets.list("")?.toSet().orEmpty()
+            if ("SriGuruGranthSahibJiDarpanEnglish.pdf" !in assets) {
+                onComplete()
+                return
+            }
+
+            val tempPdf = File(ctx.cacheDir, "embedded_darpan.pdf")
+            if (!tempPdf.exists()) {
+                ctx.assets.open("SriGuruGranthSahibJiDarpanEnglish.pdf").use { input ->
+                    FileOutputStream(tempPdf).use { output -> input.copyTo(output) }
+                }
+            }
+
+            val docTitle = "Sri Guru Granth Sahib Ji Darpan"
+            PDDocument.load(tempPdf, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                val stripper = DarpanColorTextStripper()
+                for (page in 1..doc.numberOfPages) {
+                    stripper.resetPageBuffers()
+                    stripper.startPage = page
+                    stripper.endPage = page
+                    stripper.getText(doc)
+
+                    val entries = stripper.buildStructuredEntries()
+                    for (entry in entries) {
+                        val subLines = GurmukhiLineFormatter.segmentIntoPangtis(entry.gurmukhi)
+                        subLines.forEachIndexed { idx, lineText ->
+                            onEntryExtracted(
+                                docTitle,
+                                page,
+                                lineText,
+                                if (idx == 0) entry.pronunciation else "",
+                                if (idx == 0) entry.meaning else ""
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            onComplete()
+        }
+    }
+
+    private data class DarpanRow(
+        val gurmukhi: String,
+        val pronunciation: String,
+        val meaning: String
+    )
+
+    private class DarpanColorTextStripper : PDFTextStripper() {
+        private val redBuf = StringBuilder()
+        private val blackBuf = StringBuilder()
+        private val blueBuf = StringBuilder()
+        private val rows = mutableListOf<DarpanRow>()
+        private var lastColorTag = ""
+
+        init {
+            sortByPosition = true
+        }
+
+        fun resetPageBuffers() {
+            redBuf.clear()
+            blackBuf.clear()
+            blueBuf.clear()
+            rows.clear()
+            lastColorTag = ""
+        }
+
+        override fun processTextPosition(text: TextPosition) {
+            val unicode = text.unicode ?: return
+            val color = graphicsState?.nonStrokingColor
+            val rgb = runCatching { color?.toRGB() }.getOrNull() ?: 0
+            val r = (rgb shr 16) and 0xFF
+            val g = (rgb shr 8) and 0xFF
+            val b = rgb and 0xFF
+
+            val tag = when {
+                r > 130 && g < 90 && b < 90 -> "RED"
+                b > 110 && r < 95 -> "BLUE"
+                else -> "BLACK"
+            }
+
+            // When a new RED Gurmukhi line starts after previous BLUE/BLACK blocks, flush previous row
+            if (tag == "RED" && lastColorTag != "RED" && redBuf.isNotEmpty()) {
+                flushCurrentRow()
+            }
+            lastColorTag = tag
+
+            when (tag) {
+                "RED" -> redBuf.append(unicode)
+                "BLUE" -> blueBuf.append(unicode)
+                else -> blackBuf.append(unicode)
+            }
+        }
+
+        private fun flushCurrentRow() {
+            val g = Normalizer.normalize(redBuf.toString().replace(Regex("\\s+"), " ").trim(), Normalizer.Form.NFC)
+            val p = blackBuf.toString().replace(Regex("\\s+"), " ").trim()
+            val m = blueBuf.toString().replace(Regex("\\s+"), " ").trim()
+            if (g.isNotEmpty()) {
+                rows.add(DarpanRow(gurmukhi = g, pronunciation = p, meaning = m))
+            }
+            redBuf.clear()
+            blackBuf.clear()
+            blueBuf.clear()
+        }
+
+        fun buildStructuredEntries(): List<DarpanRow> {
+            flushCurrentRow()
+            return rows.toList()
+        }
+    }
+
     override fun downloadOfflineVoiceModel() {
         val ctx = appContext ?: return
         if (_voiceModelDownloadProgress.value > 0f) return
@@ -227,7 +357,7 @@ object AndroidPlatformServices : PlatformCastBridge {
 
         if (_isListening.value) return
         _isListening.value = true
-        _voiceStatusMessage.value = "Loading offline acoustic engine..."
+        _voiceStatusMessage.value = "Starting Kirtan / Slow Singing Listener..."
 
         audioRecordJob?.cancel()
         audioRecordJob = serverScope.launch(Dispatchers.IO) {
@@ -246,8 +376,9 @@ object AndroidPlatformServices : PlatformCastBridge {
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(4096)
 
+                // VOICE_PERFORMANCE preserves slow raag alaaps and harmonium-accompanied vocals without aggressive AGC clipping
                 recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.VOICE_PERFORMANCE,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -261,14 +392,22 @@ object AndroidPlatformServices : PlatformCastBridge {
                 }
 
                 recorder.startRecording()
-                _voiceStatusMessage.value = "Listening Live (Zero Beeps • 100% Offline)..."
+                _voiceStatusMessage.value = "Listening to Slow Kirtan / Raag (Rolling Window Active)..."
 
                 val buffer = ShortArray(2048)
                 val jsonParser = Json { ignoreUnknownKeys = true }
+                // Rolling window accumulates slow words across pauses & alaaps so slow singing isn't lost
+                val rollingFinalWords = ArrayDeque<String>()
 
                 while (isActive && _isListening.value) {
                     val readCount = recorder.read(buffer, 0, buffer.size)
                     if (readCount > 0) {
+                        // Gentle software gain boost (1.8x) for distant stage singing
+                        for (i in 0 until readCount) {
+                            val boosted = (buffer[i] * 1.8f).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            buffer[i] = boosted.toShort()
+                        }
+
                         val isFinal = recognizer.acceptWaveForm(buffer, readCount)
                         val rawJson = if (isFinal) recognizer.result else recognizer.partialResult
                         val key = if (isFinal) "text" else "partial"
@@ -277,8 +416,19 @@ object AndroidPlatformServices : PlatformCastBridge {
                         }.getOrNull().orEmpty().trim()
 
                         if (heardRaw.isNotEmpty()) {
-                            val gurmukhiHeard = devanagariToGurmukhi(heardRaw)
-                            _liveRecognizedSpeech.value = gurmukhiHeard
+                            val gurmukhiChunk = devanagariToGurmukhi(heardRaw)
+                            if (isFinal) {
+                                gurmukhiChunk.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
+                                    rollingFinalWords.addLast(w)
+                                    while (rollingFinalWords.size > 16) rollingFinalWords.removeFirst()
+                                }
+                                _liveRecognizedSpeech.value = rollingFinalWords.joinToString(" ")
+                            } else {
+                                val combined = (rollingFinalWords.toList() + gurmukhiChunk)
+                                    .takeLast(16)
+                                    .joinToString(" ")
+                                _liveRecognizedSpeech.value = combined
+                            }
                         }
                     }
                 }
@@ -373,7 +523,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
             sb.append(mapped)
         }
-        return sb.toString()
+        return Normalizer.normalize(sb.toString(), Normalizer.Form.NFC)
     }
 
     override fun savePersistedPdfCache(serializedData: String) {
@@ -501,7 +651,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                         for (p in 1..total) {
                             stripper.startPage = p
                             stripper.endPage = p
-                            val pageText = stripper.getText(doc)
+                            val pageText = Normalizer.normalize(stripper.getText(doc), Normalizer.Form.NFC)
                             onPageExtracted(title, p, pageText)
                             if (p % 10 == 0 || p == total) {
                                 withContext(Dispatchers.Main) {
@@ -549,6 +699,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         return "192.168.43.1"
     }
 
+    // Trilinear Darpan TV Display: Red Gurmukhi, Black Pronunciation, Blue Meaning
     private fun buildProjectorHtml(): String {
         return """
 <!DOCTYPE html>
@@ -561,8 +712,8 @@ object AndroidPlatformServices : PlatformCastBridge {
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: #060D1A;
-    color: #FFFFFF;
+    background: #FFFFFF;
+    color: #111827;
     font-family: 'Noto Sans Gurmukhi', system-ui, sans-serif;
     height: 100vh;
     display: flex;
@@ -574,34 +725,41 @@ object AndroidPlatformServices : PlatformCastBridge {
     overflow: hidden;
   }
   #gurmukhi {
-    color: #FFD166;
+    color: #C8102E;
     font-size: 5.0vw;
     font-weight: 700;
     line-height: 1.45;
-    margin-bottom: 2.2vh;
-    text-shadow: 0 4px 20px rgba(0,0,0,0.8);
+    margin-bottom: 2.0vh;
+  }
+  #pronunciation {
+    color: #111827;
+    font-size: 2.5vw;
+    font-weight: 600;
+    line-height: 1.35;
+    max-width: 90vw;
+    margin-bottom: 1.8vh;
   }
   .meaning-line {
+    color: #0B5394;
     font-size: 2.4vw;
+    font-weight: 500;
     line-height: 1.4;
-    max-width: 88vw;
-    margin-bottom: 1.4vh;
+    max-width: 90vw;
+    margin-bottom: 1.2vh;
   }
-  .meaning-0 { color: #A5F3FC; }
-  .meaning-1 { color: #F8FAFC; }
-  .meaning-2 { color: #CBD5E1; }
   #meta {
     position: fixed;
     bottom: 2vh;
     right: 3vw;
     font-size: 1.3vw;
-    color: #94A3B8;
+    color: #475569;
   }
 </style>
 </head>
 <body>
   <div id="stage">
     <div id="gurmukhi">ੴ ਸਤਿਗੁਰ ਪ੍ਰਸਾਦਿ ॥</div>
+    <div id="pronunciation">Ik-oankaar satgur parsaad.</div>
     <div id="meanings"></div>
   </div>
   <div id="meta">Live Gurbani TV</div>
@@ -618,14 +776,15 @@ object AndroidPlatformServices : PlatformCastBridge {
       stage.style.opacity = '1';
       document.getElementById('gurmukhi').textContent = data.gurmukhi || '';
       document.getElementById('gurmukhi').style.fontSize = (5.0 * (data.fontScale || 1)) + 'vw';
+      document.getElementById('pronunciation').textContent = data.transliteration || '';
       const container = document.getElementById('meanings');
       container.innerHTML = '';
       const list = (data.orderedMeanings && data.orderedMeanings.length > 0)
         ? data.orderedMeanings
         : (data.translation ? data.translation.split('\n') : []);
-      list.forEach((text, i) => {
+      list.forEach((text) => {
         const div = document.createElement('div');
-        div.className = 'meaning-line meaning-' + i;
+        div.className = 'meaning-line';
         div.textContent = text;
         container.appendChild(div);
       });

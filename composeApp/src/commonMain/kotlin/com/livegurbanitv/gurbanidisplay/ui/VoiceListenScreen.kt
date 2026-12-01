@@ -9,7 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -66,25 +66,28 @@ fun VoiceListenScreen(
             color = NavyDeep
         )
 
-        // Launches Google's native YouTube-style Voice Search sheet
+        // Single In-App Button: No Google popup dialog and zero start/stop tones
         Button(
-            onClick = { castBridge.startVoiceListening() },
+            onClick = {
+                if (isListening) castBridge.stopVoiceListening()
+                else castBridge.startVoiceListening()
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(76.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (isListening) SaffronPrimary else EmeraldLive
+                containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
             )
         ) {
             Icon(
-                imageVector = if (spokenText.isNotBlank()) Icons.Default.Refresh else Icons.Default.Mic,
+                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
                 contentDescription = "Voice Search",
                 modifier = Modifier.size(34.dp)
             )
             Spacer(Modifier.width(12.dp))
             Text(
-                text = if (isListening) "LISTENING..." else "TAP TO SPEAK / SING SHABAD",
+                text = if (isListening) "STOP LISTENING" else "TAP TO SPEAK / SING SHABAD",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
             )

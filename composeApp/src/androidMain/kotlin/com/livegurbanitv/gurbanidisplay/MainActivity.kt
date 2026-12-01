@@ -1,8 +1,10 @@
 package com.livegurbanitv.gurbanidisplay
 
-import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,10 +32,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    private val micPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) {
-                AndroidPlatformServices.onMicPermissionGranted()
+    // Native Google Voice Search Dialog (exact same engine as YouTube Voice Search)
+    private val voiceSearchLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).orEmpty()
+                AndroidPlatformServices.onNativeVoiceSearchResult(matches)
+            } else {
+                AndroidPlatformServices.onNativeVoiceSearchCancelled()
             }
         }
 
@@ -49,13 +55,18 @@ class MainActivity : ComponentActivity() {
                 onPdfComplete = completeCb
                 pdfPickerLauncher.launch(arrayOf("application/pdf"))
             },
-            requestMic = {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            launchVoiceDialog = { intent ->
+                voiceSearchLauncher.launch(intent)
             }
         )
 
         setContent {
             App()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AndroidPlatformServices.refreshServerIpAddress()
     }
 }

@@ -5,6 +5,7 @@ import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import platform.Foundation.NSURL
+import platform.Foundation.NSUserDefaults
 import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationOpenSettingsURLString
 
@@ -24,14 +25,8 @@ object IosPlatformServices : PlatformCastBridge {
     private val _liveRecognizedSpeech = MutableStateFlow("")
     override val liveRecognizedSpeech: StateFlow<String> = _liveRecognizedSpeech
 
-    private val _voiceStatusMessage = MutableStateFlow("Tap Listen to start SFSpeechRecognizer")
+    private val _voiceStatusMessage = MutableStateFlow("Ready • Tap green button for Voice Search")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
-
-    private val _isOfflineVoiceModelReady = MutableStateFlow(true)
-    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
-
-    private val _voiceModelDownloadProgress = MutableStateFlow(1f)
-    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
 
     override fun startLocalDisplayServer(port: Int) {
         _isServerRunning.value = true
@@ -61,6 +56,19 @@ object IosPlatformServices : PlatformCastBridge {
 
     override fun stopVoiceListening() {
         _isListening.value = false
-        _voiceStatusMessage.value = "Stopped"
+        _voiceStatusMessage.value = "Voice search ready"
+    }
+
+    override fun saveSelectedMeaningLanguages(codes: List<String>) {
+        NSUserDefaults.standardUserDefaults.setObject(
+            codes.take(3).joinToString(","),
+            forKey = "meaning_langs"
+        )
+    }
+
+    override fun loadSelectedMeaningLanguages(): List<String> {
+        val raw = NSUserDefaults.standardUserDefaults.stringForKey("meaning_langs")
+            ?: return listOf("pa", "en")
+        return raw.split(",").filter { it.isNotBlank() }.take(3)
     }
 }

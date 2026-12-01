@@ -1,12 +1,18 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -32,6 +38,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.text.Normalizer
 import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.time.Duration.Companion.seconds
@@ -41,12 +48,14 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var appContext: Context? = null
     private var activityRef: WeakReference<Activity>? = null
     private var pdfBatchInvoker: ((onProgress: (Int, Int) -> Unit, onPageBatch: (title: String, pageNum: Int, text: String) -> Unit, onComplete: (String) -> Unit) -> Unit)? = null
-    private var voiceDialogLauncher: ((Intent) -> Unit)? = null
+    private var micRequester: (() -> Unit)? = null
+
+    private var activePort: Int = 51430
 
     private val _isServerRunning = MutableStateFlow(false)
     override val isServerRunning: StateFlow<Boolean> = _isServerRunning
 
-    private val _serverUrl = MutableStateFlow("http://192.168.43.1:8080")
+    private val _serverUrl = MutableStateFlow("http://192.168.43.1:51430")
     override val serverUrl: StateFlow<String> = _serverUrl
 
     private val _connectedScreensCount = MutableStateFlow(0)
@@ -58,13 +67,16 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val _liveRecognizedSpeech = MutableStateFlow("")
     override val liveRecognizedSpeech: StateFlow<String> = _liveRecognizedSpeech
 
-    private val _voiceStatusMessage = MutableStateFlow("Ready • Tap green button for Google Voice Search")
+    private val _voiceStatusMessage = MutableStateFlow("Ready • Tap green button to listen silently")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
 
     private var serverEngine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val sessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private var latestPayloadJson: String = Json.encodeToString(BroadcastPayload())
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var muteRestoreJob: Job? = null
 
     fun attachActivity(
         activity: Activity,
@@ -73,57 +85,145 @@ object AndroidPlatformServices : PlatformCastBridge {
             onPageBatch: (title: String, pageNum: Int, text: String) -> Unit,
             onComplete: (String) -> Unit
         ) -> Unit,
-        launchVoiceDialog: (Intent) -> Unit
+        requestMic: () -> Unit
     ) {
         appContext = activity.applicationContext
         activityRef = WeakReference(activity)
         pdfBatchInvoker = launchPicker
-        voiceDialogLauncher = launchVoiceDialog
+        micRequester = requestMic
+    }
+
+    fun onMicPermissionGranted() {
+        startVoiceListening()
     }
 
     override fun startVoiceListening() {
-        val launcher = voiceDialogLauncher ?: return
-        _isListening.value = true
-        _voiceStatusMessage.value = "Listening via Google Voice Search (pa-IN)..."
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak or Sing Gurbani Shabad (ਪੰਜਾਬੀ / English)...")
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
+        val act = activityRef?.get() ?: return
+        val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            micRequester?.invoke()
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(act)) {
+            _voiceStatusMessage.value = "Google Speech Service unavailable on this device."
+            return
         }
 
-        try {
-            launcher.invoke(intent)
-        } catch (e: Exception) {
-            _isListening.value = false
-            _voiceStatusMessage.value = "Google Voice Search unavailable: ${e.message}"
+        // Mute system & notification streams briefly so start tone is completely silent
+        muteSystemBeepTemporarily(450L)
+
+        act.runOnUiThread {
+            try {
+                speechRecognizer?.destroy()
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
+                    setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) {
+                            _isListening.value = true
+                            _voiceStatusMessage.value = "Listening silently (Speak or sing Gurbani)..."
+                        }
+
+                        override fun onBeginningOfSpeech() {
+                            _voiceStatusMessage.value = "Hearing voice..."
+                        }
+
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+
+                        override fun onEndOfSpeech() {
+                            muteSystemBeepTemporarily(450L)
+                            _voiceStatusMessage.value = "Matching Shabad..."
+                        }
+
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            val best = partialResults
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
+                            if (!best.isNullOrBlank()) {
+                                _liveRecognizedSpeech.value = best
+                            }
+                        }
+
+                        override fun onResults(results: Bundle?) {
+                            muteSystemBeepTemporarily(450L)
+                            _isListening.value = false
+                            val candidates = results
+                                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                .orEmpty()
+                            val best = candidates.firstOrNull().orEmpty().trim()
+                            if (best.isNotEmpty()) {
+                                _liveRecognizedSpeech.value = best
+                                _voiceStatusMessage.value = "Matched! Tap green button again for next Shabad."
+                            } else {
+                                _voiceStatusMessage.value = "No words caught. Tap button to listen again."
+                            }
+                        }
+
+                        override fun onError(error: Int) {
+                            muteSystemBeepTemporarily(450L)
+                            _isListening.value = false
+                            _voiceStatusMessage.value = when (error) {
+                                SpeechRecognizer.ERROR_NO_MATCH -> "Could not hear clearly. Tap button and speak closer."
+                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap button to try again."
+                                SpeechRecognizer.ERROR_NETWORK,
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error. Check internet or offline Punjabi pack."
+                                else -> "Ready • Tap green button to listen"
+                            }
+                        }
+
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                    })
+
+                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                    }
+                    startListening(intent)
+                }
+            } catch (e: Exception) {
+                _isListening.value = false
+                _voiceStatusMessage.value = "Voice init failed: ${e.message}"
+            }
         }
     }
 
     override fun stopVoiceListening() {
+        muteSystemBeepTemporarily(450L)
         _isListening.value = false
-        _voiceStatusMessage.value = "Voice search ready"
-    }
-
-    fun onNativeVoiceSearchResult(candidates: List<String>) {
-        _isListening.value = false
-        val primary = candidates.firstOrNull().orEmpty().trim()
-        if (primary.isNotEmpty()) {
-            _liveRecognizedSpeech.value = primary
-            _voiceStatusMessage.value = "Recognized (${candidates.size} interpretations checked)"
-        } else {
-            _voiceStatusMessage.value = "No words recognized. Tap button to try again."
+        _voiceStatusMessage.value = "Stopped • Tap green button to listen"
+        activityRef?.get()?.runOnUiThread {
+            try {
+                speechRecognizer?.stopListening()
+                speechRecognizer?.destroy()
+            } catch (_: Exception) { }
+            speechRecognizer = null
         }
     }
 
-    fun onNativeVoiceSearchCancelled() {
-        _isListening.value = false
-        _voiceStatusMessage.value = "Voice search ready"
+    /**
+     * Suppresses the Android SpeechRecognizer start/stop chime on both
+     * STREAM_NOTIFICATION and STREAM_SYSTEM without launching any popup UI.
+     */
+    private fun muteSystemBeepTemporarily(durationMs: Long) {
+        val ctx = appContext ?: return
+        val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        muteRestoreJob?.cancel()
+        try {
+            audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_MUTE, 0)
+            audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_MUTE, 0)
+        } catch (_: Exception) { }
+
+        muteRestoreJob = serverScope.launch(Dispatchers.Main) {
+            delay(durationMs)
+            try {
+                audioManager.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, AudioManager.ADJUST_UNMUTE, 0)
+                audioManager.adjustStreamVolume(AudioManager.STREAM_SYSTEM, AudioManager.ADJUST_UNMUTE, 0)
+            } catch (_: Exception) { }
+        }
     }
 
     override fun loadBundledVersesJson(): String {
@@ -221,46 +321,59 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     fun refreshServerIpAddress() {
-        _serverUrl.value = "http://${getLocalIpAddress()}:8080"
+        _serverUrl.value = "http://${getLocalIpAddress()}:$activePort"
     }
 
     override fun startLocalDisplayServer(port: Int) {
-        refreshServerIpAddress()
-        if (_isServerRunning.value && serverEngine != null) return
+        if (_isServerRunning.value && serverEngine != null) {
+            refreshServerIpAddress()
+            return
+        }
+
+        // High-probability free private/ephemeral ports with OS-assigned fallback (0)
+        val candidatePorts = listOf(51430, 52080, 58080, 38080, 45080, 0)
 
         serverScope.launch {
-            try {
-                serverEngine?.stop(100, 200)
-                serverEngine = embeddedServer(CIO, port = port, host = "0.0.0.0") {
-                    install(WebSockets) {
-                        pingPeriod = 15.seconds
-                        timeout = 30.seconds
-                    }
-                    routing {
-                        get("/") {
-                            call.respondText(buildProjectorHtml(), ContentType.Text.Html)
+            for (candidate in candidatePorts) {
+                try {
+                    val freePort = ServerSocket(candidate).use { it.localPort }
+
+                    serverEngine?.stop(100, 200)
+                    serverEngine = embeddedServer(CIO, port = freePort, host = "0.0.0.0") {
+                        install(WebSockets) {
+                            pingPeriod = 15.seconds
+                            timeout = 30.seconds
                         }
-                        get("/ping") {
-                            call.respondText("OK - Live Gurbani TV Active", ContentType.Text.Plain)
-                        }
-                        webSocket("/live") {
-                            sessions.add(this)
-                            _connectedScreensCount.value = sessions.size
-                            try {
-                                send(Frame.Text(latestPayloadJson))
-                                for (frame in incoming) { }
-                            } finally {
-                                sessions.remove(this)
+                        routing {
+                            get("/") {
+                                call.respondText(buildProjectorHtml(), ContentType.Text.Html)
+                            }
+                            get("/ping") {
+                                call.respondText("OK - Live Gurbani TV Active on $freePort", ContentType.Text.Plain)
+                            }
+                            webSocket("/live") {
+                                sessions.add(this)
                                 _connectedScreensCount.value = sessions.size
+                                try {
+                                    send(Frame.Text(latestPayloadJson))
+                                    for (frame in incoming) { }
+                                } finally {
+                                    sessions.remove(this)
+                                    _connectedScreensCount.value = sessions.size
+                                }
                             }
                         }
-                    }
-                }.start(wait = false)
-                _isServerRunning.value = true
-                refreshServerIpAddress()
-            } catch (_: Exception) {
-                _isServerRunning.value = false
+                    }.start(wait = false)
+
+                    activePort = freePort
+                    _isServerRunning.value = true
+                    refreshServerIpAddress()
+                    return@launch
+                } catch (_: Exception) {
+                    // Port occupied, try next candidate
+                }
             }
+            _isServerRunning.value = false
         }
     }
 

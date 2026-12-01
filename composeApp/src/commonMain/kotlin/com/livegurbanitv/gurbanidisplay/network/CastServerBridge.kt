@@ -12,8 +12,6 @@ interface PlatformCastBridge {
     val isListening: StateFlow<Boolean>
     val liveRecognizedSpeech: StateFlow<String>
     val voiceStatusMessage: StateFlow<String>
-    val isOfflineVoiceModelReady: StateFlow<Boolean>
-    val voiceModelDownloadProgress: StateFlow<Float>
 
     fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
@@ -34,7 +32,6 @@ interface PlatformCastBridge {
     ) {
     }
 
-    fun downloadOfflineVoiceModel() {}
     fun startVoiceListening()
     fun stopVoiceListening()
 

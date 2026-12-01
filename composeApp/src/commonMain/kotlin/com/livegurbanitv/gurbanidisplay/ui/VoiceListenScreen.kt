@@ -7,10 +7,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,8 +34,6 @@ fun VoiceListenScreen(
     val isListening by castBridge.isListening.collectAsState()
     val spokenText by castBridge.liveRecognizedSpeech.collectAsState()
     val statusMsg by castBridge.voiceStatusMessage.collectAsState()
-    val isModelReady by castBridge.isOfflineVoiceModelReady.collectAsState()
-    val downloadProgress by castBridge.voiceModelDownloadProgress.collectAsState()
 
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
@@ -64,72 +61,30 @@ fun VoiceListenScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Listen & Guess Shabad (Live Kirtan)",
+            text = "Voice Shabad Search (Punjabi / English)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
 
-        // One-Time Offline Neural Voice Model Setup Banner (Zero Beeps, 100% Offline)
-        if (!isModelReady) {
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3CD))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "One-Time Setup: Download Offline Kirtan Voice Engine (42 MB)",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NavyDeep
-                    )
-                    Text(
-                        text = "Eliminates system beeps and listens continuously offline during Kirtan.",
-                        fontSize = 14.sp
-                    )
-                    if (downloadProgress > 0f && downloadProgress < 1f) {
-                        LinearProgressIndicator(
-                            progress = { downloadProgress },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Button(
-                        onClick = { castBridge.downloadOfflineVoiceModel() },
-                        enabled = downloadProgress == 0f,
-                        modifier = Modifier.fillMaxWidth().height(50.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = "Download")
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (downloadProgress > 0f) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Download Offline Voice Engine Now",
-                            fontSize = 16.sp
-                        )
-                    }
-                }
-            }
-        }
-
+        // Launches Google's native YouTube-style Voice Search sheet
         Button(
-            onClick = {
-                if (isListening) castBridge.stopVoiceListening()
-                else castBridge.startVoiceListening()
-            },
+            onClick = { castBridge.startVoiceListening() },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(76.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
+                containerColor = if (isListening) SaffronPrimary else EmeraldLive
             )
         ) {
             Icon(
-                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                contentDescription = "Microphone",
+                imageVector = if (spokenText.isNotBlank()) Icons.Default.Refresh else Icons.Default.Mic,
+                contentDescription = "Voice Search",
                 modifier = Modifier.size(34.dp)
             )
             Spacer(Modifier.width(12.dp))
             Text(
-                text = if (isListening) "STOP LISTENING" else "TAP TO LISTEN TO SHABAD",
+                text = if (isListening) "LISTENING..." else "TAP TO SPEAK / SING SHABAD",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -174,7 +129,7 @@ fun VoiceListenScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Heard Gurbani words will stream here..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Tap the green button and speak or sing a Gurbani line..." else "\"$spokenText\"",
                     color = Color.White,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.Medium
@@ -183,7 +138,7 @@ fun VoiceListenScreen(
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Waiting for Shabad audio..." else "Top Guessed Shabads (Tap to Display):",
+            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Top Guessed Shabads (Tap to Display):",
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -209,7 +164,7 @@ fun VoiceListenScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "${match.pangti.source} • Page/Ang ${match.pangti.ang}",
+                                text = "${match.pangti.source} • Ang ${match.pangti.ang}",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = SaffronPrimary
@@ -226,9 +181,26 @@ fun VoiceListenScreen(
                             text = match.pangti.gurmukhi,
                             fontSize = 22.sp,
                             fontWeight = FontWeight.Bold,
-                            color = NavyDeep,
+                            color = DarpanRedGurmukhi,
                             lineHeight = 34.sp
                         )
+                        if (match.pangti.transliteration.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = match.pangti.transliteration,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = DarpanBlackPronunciation
+                            )
+                        }
+                        if (match.pangti.englishTranslation.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = match.pangti.englishTranslation,
+                                fontSize = 14.sp,
+                                color = DarpanBlueMeaning
+                            )
+                        }
                     }
                 }
             }

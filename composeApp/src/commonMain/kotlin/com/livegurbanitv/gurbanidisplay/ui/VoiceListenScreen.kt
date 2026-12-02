@@ -71,10 +71,10 @@ fun VoiceListenScreen(
         )
     }
 
+    // Strict >= 70% confidence threshold for both New Shabad (8-15 words) and Next Pangti (initial 2-5 words)
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        val threshold = if (isAnchorLocked) 0.66f else 0.68f
-        if (autoProjectEnabled && top != null && top.confidence >= threshold && top.pangti.id != lastAutoProjectedId) {
+        if (autoProjectEnabled && top != null && top.confidence >= 0.70f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             if (!isAnchorLocked) {
                 isAnchorLocked = true
@@ -93,9 +93,9 @@ fun VoiceListenScreen(
     ) {
         Text(
             text = if (isAnchorLocked)
-                "Shabad Locked • Tracking 4–6 Words (±12 Pangtis)"
+                "Shabad Locked • Initial 2–5 Words (≥70%)"
             else
-                "New Shabad Search ($currentWordCount / 10 Words Heard)",
+                "New Shabad Search ($currentWordCount / 8–15 Words • ≥70%)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
@@ -166,9 +166,9 @@ fun VoiceListenScreen(
                     Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
                         text = if (isAnchorLocked)
-                            "Matching 4–6 words inside ±12 pangtis of Main Shabad"
+                            "Matching initial 2–5 words (≥70%) within ±12 pangtis"
                         else
-                            "Collecting 10–12 words to identify exact Shabad from all Banis",
+                            "Matching 8–15 words (≥70%) across all Banis",
                         fontSize = 14.sp
                     )
                 }
@@ -206,10 +206,10 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Listening for next 4–6 words in this Shabad..."
-                else "Keep singing/speaking (${maxOf(0, 10 - currentWordCount)} more words needed to lock Shabad)..."
+                if (isAnchorLocked) "Listening for initial 2–5 words of next pangti (≥70% match)..."
+                else "Listening (${maxOf(0, 8 - currentWordCount)} more words needed for 8–15 word match)..."
             else
-                "Matched Pangtis (Tap to Display & Lock):",
+                "Matched Pangtis (≥70%):",
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -231,7 +231,7 @@ fun VoiceListenScreen(
                             onShabadGuessed(match.pangti, false)
                         },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 66) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = BorderStroke(2.dp, EmeraldLive),
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -252,7 +252,7 @@ fun VoiceListenScreen(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 66) EmeraldLive else NavyDeep
+                                color = EmeraldLive
                             )
                         }
                         Spacer(Modifier.height(6.dp))

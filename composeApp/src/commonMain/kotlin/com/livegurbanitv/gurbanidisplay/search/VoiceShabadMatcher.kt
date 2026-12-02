@@ -16,10 +16,8 @@ data class VoiceMatchResult(
 object VoiceShabadMatcher {
 
     /**
-     * Predicts the matching pangti from just 2-3 spoken/sung words:
-     * 1. First checks the active Shabad's upcoming lines (next 5 lines + Rahao + previous 2 lines)
-     *    with a strong contextual boost so switching to the next pangti takes milliseconds.
-     * 2. Also scans the full Gurbani corpus & loaded PDFs in case the Raagi starts a new Shabad.
+     * Evaluates strictly on the latest 5–8 words (minimum 2 words) so old words
+     * from the previous pangti never dilute the current pangti match.
      */
     fun matchSpokenText(
         spokenText: String,
@@ -29,14 +27,20 @@ object VoiceShabadMatcher {
         currentLineId: Long? = null,
         topK: Int = 5
     ): List<VoiceMatchResult> {
-        // Focus on the latest 2 to 5 spoken words for fast next-pangti prediction
-        val recentPhrase = spokenText.trim().split(Regex("\\s+")).takeLast(5).joinToString(" ")
+        val recentWords = spokenText.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .takeLast(7) // Strict 5–8 word window
+
+        if (recentWords.isEmpty()) return emptyList()
+
+        val recentPhrase = recentWords.joinToString(" ")
         val spokenSkeleton = toPhoneticSkeleton(recentPhrase)
         if (spokenSkeleton.length < 2) return emptyList()
 
         val results = LinkedHashMap<Long, VoiceMatchResult>()
 
-        // 1. FAST CONTEXTUAL WINDOW: Check active Shabad's next 5 lines (and Rahao) first
+        // 1. FAST CONTEXTUAL WINDOW: Check active Shabad's upcoming 5 lines + Rahao first
         if (activeShabad != null && activeShabad.lines.isNotEmpty()) {
             val curIdx = activeShabad.lines.indexOfFirst { it.id == currentLineId }.coerceAtLeast(0)
             val windowStart = max(0, curIdx - 2)
@@ -44,12 +48,11 @@ object VoiceShabadMatcher {
 
             for (i in windowStart..windowEnd) {
                 val candidate = activeShabad.lines[i]
-                // Skip the exact line already displayed unless user repeats it
                 val isUpcoming = i in (curIdx + 1)..(curIdx + 5)
                 val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
 
                 val rawScore = scorePangti(spokenSkeleton, candidate.gurmukhi, candidate.transliteration)
-                if (rawScore >= 0.42f) {
+                if (rawScore >= 0.44f) {
                     val contextBoost = when {
                         isUpcoming -> 0.34f
                         isRahao -> 0.25f
@@ -66,18 +69,17 @@ object VoiceShabadMatcher {
                 }
             }
 
-            // If we already have a strong 2-3 word match in the current Shabad, return immediately!
             val bestContext = results.values.maxByOrNull { it.confidence }
             if (bestContext != null && bestContext.confidence >= 0.72f) {
                 return results.values.sortedByDescending { it.confidence }.take(topK)
             }
         }
 
-        // 2. GLOBAL CORPUS SEARCH (for starting a new Shabad)
+        // 2. GLOBAL CORPUS SEARCH (verses.json)
         for (pangti in corpus) {
             if (results.containsKey(pangti.id)) continue
             val score = scorePangti(spokenSkeleton, pangti.gurmukhi, pangti.transliteration)
-            if (score >= 0.52f) {
+            if (score >= 0.54f) {
                 results[pangti.id] = VoiceMatchResult(pangti = pangti, confidence = score, matchedFromPdf = false)
             }
         }
@@ -87,7 +89,7 @@ object VoiceShabadMatcher {
             val id = 800000L + idx
             if (results.containsKey(id)) return@forEachIndexed
             val score = scorePangti(spokenSkeleton, pdfLine.text, pdfLine.pronunciation)
-            if (score >= 0.52f) {
+            if (score >= 0.54f) {
                 val syntheticPangti = Pangti(
                     id = id,
                     shabadId = 800000 + idx,

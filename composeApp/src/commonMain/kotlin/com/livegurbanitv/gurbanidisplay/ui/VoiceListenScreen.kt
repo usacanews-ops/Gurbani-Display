@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.livegurbanitv.gurbanidisplay.model.Pangti
+import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
@@ -28,6 +29,8 @@ import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 fun VoiceListenScreen(
     searchEngine: GurbaniSearchEngine,
     pdfAiEngine: OfflinePdfAiEngine,
+    activeShabad: Shabad?,
+    currentLineId: Long?,
     castBridge: PlatformCastBridge,
     onShabadGuessed: (Pangti, autoProject: Boolean) -> Unit
 ) {
@@ -38,17 +41,20 @@ fun VoiceListenScreen(
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
 
-    val guesses = remember(spokenText) {
+    val guesses = remember(spokenText, activeShabad, currentLineId) {
         VoiceShabadMatcher.matchSpokenText(
             spokenText = spokenText,
             corpus = searchEngine.getAllPangtis(),
-            pdfLines = pdfAiEngine.getAllIndexedLines()
+            pdfLines = pdfAiEngine.getAllIndexedLines(),
+            activeShabad = activeShabad,
+            currentLineId = currentLineId
         )
     }
 
+    // Fast 2-3 word auto-advance onto Big TV (64%+ threshold with active Shabad boost)
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        if (autoProjectEnabled && top != null && top.confidence >= 0.72f && top.pangti.id != lastAutoProjectedId) {
+        if (autoProjectEnabled && top != null && top.confidence >= 0.64f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             onShabadGuessed(top.pangti, true)
         }
@@ -61,12 +67,11 @@ fun VoiceListenScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Shabad Search (Punjabi / English)",
+            text = "Voice Shabad Search (2–3 Word Fast Predict)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
 
-        // Single In-App Button: No Google popup dialog and zero start/stop tones
         Button(
             onClick = {
                 if (isListening) castBridge.stopVoiceListening()
@@ -74,7 +79,7 @@ fun VoiceListenScreen(
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(76.dp),
+                .height(74.dp),
             shape = RoundedCornerShape(18.dp),
             colors = ButtonDefaults.buttonColors(
                 containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
@@ -105,8 +110,8 @@ fun VoiceListenScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
-                    Text("Automatically display top match when 72%+ sure", fontSize = 14.sp)
+                    Text("Auto-Show Next Line on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
+                    Text("Predicts next pangti from 2–3 spoken words", fontSize = 14.sp)
                 }
                 Switch(
                     checked = autoProjectEnabled,
@@ -132,7 +137,7 @@ fun VoiceListenScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Tap the green button and speak or sing a Gurbani line..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Speak or sing 2–3 words of any pangti..." else "\"$spokenText\"",
                     color = Color.White,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.Medium
@@ -141,7 +146,7 @@ fun VoiceListenScreen(
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Top Guessed Shabads (Tap to Display):",
+            text = if (guesses.isEmpty()) "Predicted Shabads will appear below:" else "Predicted Pangtis (Tap to Display):",
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -158,7 +163,7 @@ fun VoiceListenScreen(
                         .fillMaxWidth()
                         .clickable { onShabadGuessed(match.pangti, false) },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 72) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = if (pct >= 64) BorderStroke(2.dp, EmeraldLive) else null,
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -167,16 +172,19 @@ fun VoiceListenScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "${match.pangti.source} • Ang ${match.pangti.ang}",
-                                fontSize = 15.sp,
+                                text = if (match.isNextLinePrediction)
+                                    "NEXT IN SHABAD • Ang ${match.pangti.ang}"
+                                else
+                                    "${match.pangti.source} • Ang ${match.pangti.ang}",
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = SaffronPrimary
+                                color = if (match.isNextLinePrediction) EmeraldLive else SaffronPrimary
                             )
                             Text(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 72) EmeraldLive else NavyDeep
+                                color = if (pct >= 64) EmeraldLive else NavyDeep
                             )
                         }
                         Spacer(Modifier.height(6.dp))

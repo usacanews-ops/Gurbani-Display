@@ -46,7 +46,10 @@ fun VoiceListenScreen(
     var isAnchorLocked by remember { mutableStateOf(false) }
     var mainAnchorLineId by remember { mutableStateOf<Long?>(null) }
 
-    // Sync lock state when acoustic watchdog detects Shabad end (both vocals + music stopped)
+    val currentWordCount = remember(spokenText) {
+        spokenText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+    }
+
     LaunchedEffect(kirtanState) {
         if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
             isAnchorLocked = false
@@ -70,7 +73,7 @@ fun VoiceListenScreen(
 
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        val threshold = if (isAnchorLocked) 0.64f else 0.68f
+        val threshold = if (isAnchorLocked) 0.66f else 0.68f
         if (autoProjectEnabled && top != null && top.confidence >= threshold && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             if (!isAnchorLocked) {
@@ -90,9 +93,9 @@ fun VoiceListenScreen(
     ) {
         Text(
             text = if (isAnchorLocked)
-                "Locked on Shabad • Fast 3–4 Word Tracking (±12 Pangtis)"
+                "Shabad Locked • Tracking 4–6 Words (±12 Pangtis)"
             else
-                "Searching All Banis • Listening for New Shabad",
+                "New Shabad Search ($currentWordCount / 10 Words Heard)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
@@ -163,9 +166,9 @@ fun VoiceListenScreen(
                     Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
                         text = if (isAnchorLocked)
-                            "Tracking ±12 pangtis around Main Shabad (3–4 words)"
+                            "Matching 4–6 words inside ±12 pangtis of Main Shabad"
                         else
-                            "Listening longer across all Banis to mark Main Shabad",
+                            "Collecting 10–12 words to identify exact Shabad from all Banis",
                         fontSize = 14.sp
                     )
                 }
@@ -202,8 +205,12 @@ fun VoiceListenScreen(
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Matched Pangtis (Tap to Display & Lock):",
-            fontSize = 17.sp,
+            text = if (guesses.isEmpty())
+                if (isAnchorLocked) "Listening for next 4–6 words in this Shabad..."
+                else "Keep singing/speaking (${maxOf(0, 10 - currentWordCount)} more words needed to lock Shabad)..."
+            else
+                "Matched Pangtis (Tap to Display & Lock):",
+            fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
         )
@@ -224,7 +231,7 @@ fun VoiceListenScreen(
                             onShabadGuessed(match.pangti, false)
                         },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 64) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = if (pct >= 66) BorderStroke(2.dp, EmeraldLive) else null,
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -245,7 +252,7 @@ fun VoiceListenScreen(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 64) EmeraldLive else NavyDeep
+                                color = if (pct >= 66) EmeraldLive else NavyDeep
                             )
                         }
                         Spacer(Modifier.height(6.dp))

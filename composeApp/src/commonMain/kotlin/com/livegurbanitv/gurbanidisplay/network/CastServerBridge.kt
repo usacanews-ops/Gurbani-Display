@@ -19,7 +19,7 @@ interface PlatformCastBridge {
     fun savePersistedVersesJson(rawJson: String) {}
     fun loadPersistedVersesJson(): String = ""
 
-    fun startLocalDisplayServer(port: Int = 8080)
+    fun startLocalDisplayServer(port: Int = 51430)
     fun stopLocalDisplayServer()
     fun broadcastPangti(payload: BroadcastPayload)
     fun openWifiDirectOrCastSettings()
@@ -34,6 +34,7 @@ interface PlatformCastBridge {
 
     fun startVoiceListening()
     fun stopVoiceListening()
+    fun setShabadLockedMode(isLocked: Boolean) {}
 
     fun savePersistedPdfCache(serializedData: String) {}
     fun loadPersistedPdfCache(): String = ""

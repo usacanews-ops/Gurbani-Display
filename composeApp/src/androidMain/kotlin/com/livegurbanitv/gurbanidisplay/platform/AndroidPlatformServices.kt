@@ -97,6 +97,14 @@ object AndroidPlatformServices : PlatformCastBridge {
         startVoiceListening()
     }
 
+    private fun trimToRecentWords(raw: String, maxWords: Int = 7): String {
+        return raw.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .takeLast(maxWords)
+            .joinToString(" ")
+    }
+
     override fun startVoiceListening() {
         val act = activityRef?.get() ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -109,7 +117,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        // Mute system & notification streams briefly so start tone is completely silent
         muteSystemBeepTemporarily(450L)
 
         act.runOnUiThread {
@@ -119,7 +126,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
                             _isListening.value = true
-                            _voiceStatusMessage.value = "Listening silently (Speak or sing Gurbani)..."
+                            _voiceStatusMessage.value = "Listening (5–8 word fast window)..."
                         }
 
                         override fun onBeginningOfSpeech() {
@@ -139,7 +146,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull()
                             if (!best.isNullOrBlank()) {
-                                _liveRecognizedSpeech.value = best
+                                _liveRecognizedSpeech.value = trimToRecentWords(best, maxWords = 7)
                             }
                         }
 
@@ -151,7 +158,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 .orEmpty()
                             val best = candidates.firstOrNull().orEmpty().trim()
                             if (best.isNotEmpty()) {
-                                _liveRecognizedSpeech.value = best
+                                _liveRecognizedSpeech.value = trimToRecentWords(best, maxWords = 7)
                                 _voiceStatusMessage.value = "Matched! Tap green button again for next Shabad."
                             } else {
                                 _voiceStatusMessage.value = "No words caught. Tap button to listen again."
@@ -179,8 +186,9 @@ object AndroidPlatformServices : PlatformCastBridge {
                         putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
                         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+                        // Shorter silence window so 5-8 word phrases commit rapidly without accumulating 15-20 words
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
                     }
                     startListening(intent)
                 }
@@ -204,10 +212,6 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
     }
 
-    /**
-     * Suppresses the Android SpeechRecognizer start/stop chime on both
-     * STREAM_NOTIFICATION and STREAM_SYSTEM without launching any popup UI.
-     */
     private fun muteSystemBeepTemporarily(durationMs: Long) {
         val ctx = appContext ?: return
         val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -330,7 +334,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        // High-probability free private/ephemeral ports with OS-assigned fallback (0)
         val candidatePorts = listOf(51430, 52080, 58080, 38080, 45080, 0)
 
         serverScope.launch {
@@ -370,7 +373,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                     refreshServerIpAddress()
                     return@launch
                 } catch (_: Exception) {
-                    // Port occupied, try next candidate
                 }
             }
             _isServerRunning.value = false

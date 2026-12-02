@@ -15,7 +15,6 @@ data class VoiceMatchResult(
 
 object VoiceShabadMatcher {
 
-    // Pre-computed phonetic skeleton cache for sub-millisecond matching across 60,400+ verses
     private var cachedCorpusSize = -1
     private var gurmukhiSkeletonCache = emptyArray<String>()
     private var romanSkeletonCache = emptyArray<String>()
@@ -28,11 +27,14 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * Sub-millisecond Kirtan Matcher:
-     * - When mainAnchorShabad is locked: matches the latest 3-4 words strictly against
-     *   the ±12 pangti window around the Main Shabad line (instant microsecond switch).
-     * - When no Shabad is locked (new Shabad started or music+voice stopped):
-     *   listens longer (up to 15 words) and searches all Banis in verses.json.
+     * Strict Two-Stage Kirtan Matcher:
+     * 1. New Shabad Discovery (mainAnchorShabad == null):
+     *    - Strictly requires 10–12+ words (minimum 10 words, skeleton >= 16 chars)
+     *    - Searches all Banis in verses.json with a strict >= 0.68 confidence threshold.
+     *    - Never fires on 3–4 words.
+     * 2. Locked Shabad Tracking (mainAnchorShabad != null):
+     *    - Uses 4–6 words (minimum 4 words, takes last 6 words)
+     *    - Searches ONLY within ±12 pangtis around mainAnchorLineId (never jumps to random global Shabads).
      */
     fun matchSpokenText(
         spokenText: String,
@@ -51,54 +53,56 @@ object VoiceShabadMatcher {
 
         if (allWords.isEmpty()) return emptyList()
 
-        // MODE A: Main Shabad is locked -> Fast 3-4 word match inside ±12 pangtis around Main Shabad
+        // =========================================================================
+        // STAGE 2: SHABAD LOCKED -> 4–6 words strictly inside ±12 pangtis
+        // =========================================================================
         if (mainAnchorShabad != null && mainAnchorShabad.lines.isNotEmpty()) {
-            val fastWords = allWords.takeLast(4) // 3-4 words
-            val fastSkeleton = toPhoneticSkeleton(fastWords.joinToString(" "))
+            if (allWords.size < 4) return emptyList()
 
-            if (fastSkeleton.length >= 2) {
-                val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
-                val windowStart = max(0, anchorIdx - 12)
-                val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
+            val windowWords = allWords.takeLast(6) // 4 to 6 words
+            val windowSkeleton = toPhoneticSkeleton(windowWords.joinToString(" "))
+            if (windowSkeleton.length < 6) return emptyList()
 
-                val localMatches = ArrayList<VoiceMatchResult>(8)
-                for (i in windowStart..windowEnd) {
-                    val candidate = mainAnchorShabad.lines[i]
-                    val rawScore = scorePangtiDirect(fastSkeleton, candidate.gurmukhi, candidate.transliteration)
-                    if (rawScore >= 0.44f) {
-                        val isNewLine = candidate.id != activeDisplayedLineId
-                        val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
-                        val boost = when {
-                            isNewLine && isRahao -> 0.32f
-                            isNewLine -> 0.30f
-                            else -> 0.08f
-                        }
-                        val finalScore = (rawScore + boost).coerceAtMost(0.99f)
-                        localMatches.add(
-                            VoiceMatchResult(
-                                pangti = candidate,
-                                confidence = finalScore,
-                                matchedFromPdf = candidate.id >= 800000L,
-                                isLocalWindowMatch = true
-                            )
-                        )
+            val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
+            val windowStart = max(0, anchorIdx - 12)
+            val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
+
+            val localMatches = ArrayList<VoiceMatchResult>(8)
+            for (i in windowStart..windowEnd) {
+                val candidate = mainAnchorShabad.lines[i]
+                val rawScore = scorePangtiDirect(windowSkeleton, candidate.gurmukhi, candidate.transliteration)
+                if (rawScore >= 0.48f) {
+                    val isNewLine = candidate.id != activeDisplayedLineId
+                    val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
+                    val boost = when {
+                        isNewLine && isRahao -> 0.26f
+                        isNewLine -> 0.24f
+                        else -> 0.06f
                     }
-                }
-
-                if (localMatches.isNotEmpty()) {
-                    return localMatches.sortedByDescending { it.confidence }.take(topK)
+                    val finalScore = (rawScore + boost).coerceAtMost(0.99f)
+                    localMatches.add(
+                        VoiceMatchResult(
+                            pangti = candidate,
+                            confidence = finalScore,
+                            matchedFromPdf = candidate.id >= 800000L,
+                            isLocalWindowMatch = true
+                        )
+                    )
                 }
             }
 
-            // If 3-4 words haven't matched yet, keep waiting within the locked Shabad unless
-            // user or silence detector triggered Global Discovery (mainAnchorShabad == null)
-            return emptyList()
+            // Strictly stay within ±12 pangtis while locked (never leak into global wrong Shabads)
+            return localMatches.sortedByDescending { it.confidence }.take(topK)
         }
 
-        // MODE B: New Shabad Discovery -> Listen longer (up to 15 words) across ALL Banis in verses.json
-        val discoveryWords = allWords.takeLast(15)
+        // =========================================================================
+        // STAGE 1: NEW SHABAD DISCOVERY -> Strictly requires 10–12+ words
+        // =========================================================================
+        if (allWords.size < 10) return emptyList()
+
+        val discoveryWords = allWords.takeLast(14)
         val discoverySkeleton = toPhoneticSkeleton(discoveryWords.joinToString(" "))
-        if (discoverySkeleton.length < 5) return emptyList()
+        if (discoverySkeleton.length < 16) return emptyList()
 
         val globalResults = ArrayList<VoiceMatchResult>(12)
 
@@ -107,7 +111,7 @@ object VoiceShabadMatcher {
                 slidingSimilarity(discoverySkeleton, gurmukhiSkeletonCache[i]),
                 if (romanSkeletonCache[i].isNotEmpty()) slidingSimilarity(discoverySkeleton, romanSkeletonCache[i]) else 0f
             )
-            if (score >= 0.56f) {
+            if (score >= 0.65f) {
                 globalResults.add(
                     VoiceMatchResult(
                         pangti = corpus[i],
@@ -121,7 +125,7 @@ object VoiceShabadMatcher {
 
         pdfLines.forEachIndexed { idx, pdfLine ->
             val score = scorePangtiDirect(discoverySkeleton, pdfLine.text, pdfLine.pronunciation)
-            if (score >= 0.56f) {
+            if (score >= 0.65f) {
                 val syntheticPangti = Pangti(
                     id = 800000L + idx,
                     shabadId = 800000 + idx,
@@ -199,10 +203,10 @@ object VoiceShabadMatcher {
     private fun slidingSimilarity(query: String, target: String): Float {
         if (query.isEmpty() || target.isEmpty()) return 0f
         if (target.contains(query)) return 0.96f
-        if (query.contains(target) && target.length >= 3) return 0.90f
+        if (query.contains(target) && target.length >= 6) return 0.90f
 
         val qLen = query.length
-        if (target.length <= qLen + 2) {
+        if (target.length <= qLen + 3) {
             return normalizedLevenshtein(query, target)
         }
 
@@ -210,7 +214,7 @@ object VoiceShabadMatcher {
         val step = max(1, qLen / 3)
         var i = 0
         while (i <= target.length - qLen) {
-            val window = target.substring(i, min(target.length, i + qLen + 2))
+            val window = target.substring(i, min(target.length, i + qLen + 3))
             val sim = normalizedLevenshtein(query, window)
             if (sim > best) best = sim
             i += step

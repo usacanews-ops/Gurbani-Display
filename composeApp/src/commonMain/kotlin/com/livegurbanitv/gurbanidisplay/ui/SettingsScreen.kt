@@ -9,8 +9,10 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.livegurbanitv.gurbanidisplay.model.SUPPORTED_MEANING_LANGUAGES
@@ -54,11 +56,70 @@ fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text("TV Display, Languages & Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
+        Text("TV Display, QR Link & Sync", style = MaterialTheme.typography.titleLarge, color = NavyDeep)
 
+        // Card 1: Scan QR Code to Open Big Screen Display
+        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "1. Scan QR Code on TV / Laptop / Tablet",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = NavyDeep,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isServerRunning) {
+                    QrCodeCardView(url = serverUrl, size = 195.dp)
+                    Text(
+                        text = serverUrl,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SaffronPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Connected Screens: $connectedCount",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = EmeraldLive
+                    )
+                } else {
+                    Text(
+                        text = "Start the Big Screen Server below to generate the QR code.",
+                        fontSize = 16.sp
+                    )
+                }
+
+                Button(
+                    onClick = {
+                        if (isServerRunning) castBridge.stopLocalDisplayServer()
+                        else castBridge.startLocalDisplayServer(51430)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(if (isServerRunning) "Stop Big Screen Server" else "Start Big Screen Server", fontSize = 18.sp)
+                }
+
+                OutlinedButton(
+                    onClick = { castBridge.openWifiDirectOrCastSettings() },
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Cast, contentDescription = "Wi-Fi Direct")
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Wi-Fi Direct / TV Cast Settings", fontSize = 17.sp)
+                }
+            }
+        }
+
+        // Card 2: Meaning Languages Selector (Max 3)
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("1. Meaning Languages on Screen (Max 3)", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
+                Text("2. Meaning Languages on Screen (Max 3)", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
                 Text(
                     text = "Shows Gurmukhi line first, followed by your selected meaning languages (${selectedLanguages.size}/3 selected):",
                     fontSize = 15.sp
@@ -94,39 +155,7 @@ fun SettingsScreen(
             }
         }
 
-        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("2. Large Screen / Projector Link", style = MaterialTheme.typography.titleMedium, color = NavyDeep)
-                Text(
-                    text = if (isServerRunning)
-                        "Active! Open this address on the Projector PC or Smart TV browser:\n$serverUrl\nConnected Screens:$connectedCount"
-                    else
-                        "Start the local wireless screen server to project Gurbani without internet.",
-                    fontSize = 17.sp
-                )
-                Button(
-                    onClick = {
-                        if (isServerRunning) castBridge.stopLocalDisplayServer()
-                        else castBridge.startLocalDisplayServer(8080)
-                    },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text(if (isServerRunning) "Stop Big Screen Server" else "Start Big Screen Server", fontSize = 18.sp)
-                }
-
-                OutlinedButton(
-                    onClick = { castBridge.openWifiDirectOrCastSettings() },
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(Icons.Default.Cast, contentDescription = "Wi-Fi Direct")
-                    Spacer(Modifier.width(8.dp))
-                    Text("Open Wi-Fi Direct / TV Cast Settings", fontSize = 17.sp)
-                }
-            }
-        }
-
+        // Card 3: Offline Gurbani Database Sync
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardWhite)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("3. Offline Gurbani Database Sync", style = MaterialTheme.typography.titleMedium, color = NavyDeep)

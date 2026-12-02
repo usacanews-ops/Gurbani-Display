@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
+import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -70,6 +71,9 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val _voiceStatusMessage = MutableStateFlow("Ready • Tap green button to listen silently")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
 
+    private val _kirtanState = MutableStateFlow(KirtanTrackingState.IDLE)
+    override val kirtanState: StateFlow<KirtanTrackingState> = _kirtanState
+
     private var serverEngine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val sessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private var latestPayloadJson: String = Json.encodeToString(BroadcastPayload())
@@ -78,9 +82,14 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var speechRecognizer: SpeechRecognizer? = null
     private var muteRestoreJob: Job? = null
     private var restartCycleJob: Job? = null
+    private var acousticWatchdogJob: Job? = null
     private var keepListeningLoop = false
+
     private var isShabadLocked = false
-    private val rollingWordsBuffer = ArrayDeque<String>()
+    private var lastVocalActivityMs = 0L
+    private var lastMusicActivityMs = 0L
+    private var lineBufferClearedForInterlude = false
+    private val wordsBuffer = ArrayDeque<String>()
 
     fun attachActivity(
         activity: Activity,
@@ -97,8 +106,22 @@ object AndroidPlatformServices : PlatformCastBridge {
         micRequester = requestMic
     }
 
-    override fun setShabadLockedMode(isLocked: Boolean) {
+    override fun notifyMainShabadLocked(isLocked: Boolean) {
         isShabadLocked = isLocked
+        if (isLocked) {
+            _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
+            _voiceStatusMessage.value = "Main Shabad Locked • Matching 3–4 words in ±12 pangtis"
+        } else {
+            _kirtanState.value = if (_isListening.value) KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
+        }
+    }
+
+    override fun forceNewShabadSearch() {
+        isShabadLocked = false
+        wordsBuffer.clear()
+        _liveRecognizedSpeech.value = ""
+        _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
+        _voiceStatusMessage.value = "New Shabad Mode • Listening longer across all Banis..."
     }
 
     fun onMicPermissionGranted() {
@@ -119,8 +142,16 @@ object AndroidPlatformServices : PlatformCastBridge {
 
         keepListeningLoop = true
         _isListening.value = true
-        rollingWordsBuffer.clear()
+        wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
+        lastVocalActivityMs = System.currentTimeMillis()
+        lastMusicActivityMs = System.currentTimeMillis()
+        _kirtanState.value = if (isShabadLocked)
+            KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
+        else
+            KirtanTrackingState.GLOBAL_DISCOVERY_LONG
+
+        startAcousticWatchdog()
         muteSystemBeepTemporarily(550L)
 
         act.runOnUiThread {
@@ -129,17 +160,32 @@ object AndroidPlatformServices : PlatformCastBridge {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
-                            _voiceStatusMessage.value = if (isShabadLocked)
-                                "Tracking ±10 pangtis (3–4 words)..."
-                            else
-                                "Listening long to find Shabad..."
+                            _voiceStatusMessage.value = when (_kirtanState.value) {
+                                KirtanTrackingState.LOCKED_SHABAD_FAST_3_4 ->
+                                    "Shabad Locked • Tracking 3–4 words in ±12 pangtis..."
+                                KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE ->
+                                    "Music playing • Ready for next pangti in Shabad..."
+                                else ->
+                                    "Listening to find Shabad across all Banis..."
+                            }
                         }
 
                         override fun onBeginningOfSpeech() {
-                            _voiceStatusMessage.value = "Hearing Kirtan / voice..."
+                            lastVocalActivityMs = System.currentTimeMillis()
+                            lastMusicActivityMs = lastVocalActivityMs
+                            lineBufferClearedForInterlude = false
+                            if (isShabadLocked) {
+                                _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
+                            }
                         }
 
-                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onRmsChanged(rmsdB: Float) {
+                            // Harmonium / Tabla interlude typically registers > 2.2 dB above room noise floor
+                            if (rmsdB > 2.2f) {
+                                lastMusicActivityMs = System.currentTimeMillis()
+                            }
+                        }
+
                         override fun onBufferReceived(buffer: ByteArray?) {}
 
                         override fun onEndOfSpeech() {
@@ -151,11 +197,14 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull()
                             if (!best.isNullOrBlank()) {
-                                val combined = (rollingWordsBuffer.toList() + best)
+                                lastVocalActivityMs = System.currentTimeMillis()
+                                lastMusicActivityMs = lastVocalActivityMs
+                                val maxKeep = if (isShabadLocked) 4 else 15
+                                val combined = (wordsBuffer.toList() + best)
                                     .joinToString(" ")
                                     .split(Regex("\\s+"))
                                     .filter { it.isNotBlank() }
-                                    .takeLast(15)
+                                    .takeLast(maxKeep)
                                     .joinToString(" ")
                                 _liveRecognizedSpeech.value = combined
                             }
@@ -170,15 +219,19 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 .trim()
 
                             if (best.isNotEmpty()) {
+                                lastVocalActivityMs = System.currentTimeMillis()
+                                lastMusicActivityMs = lastVocalActivityMs
+                                val maxKeep = if (isShabadLocked) 4 else 15
                                 best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
-                                    rollingWordsBuffer.addLast(w)
-                                    while (rollingWordsBuffer.size > 15) rollingWordsBuffer.removeFirst()
+                                    wordsBuffer.addLast(w)
+                                    while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
                                 }
-                                _liveRecognizedSpeech.value = rollingWordsBuffer.joinToString(" ")
+                                _liveRecognizedSpeech.value = wordsBuffer.joinToString(" ")
                             }
 
                             if (keepListeningLoop) {
-                                scheduleNextSilentCycle(350L)
+                                // Ultra-fast 150ms restart so zero syllables are missed between pangtis
+                                scheduleNextSilentCycle(150L)
                             } else {
                                 _isListening.value = false
                             }
@@ -191,7 +244,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 return
                             }
                             if (keepListeningLoop) {
-                                scheduleNextSilentCycle(650L)
+                                scheduleNextSilentCycle(350L)
                             } else {
                                 _isListening.value = false
                             }
@@ -204,6 +257,40 @@ object AndroidPlatformServices : PlatformCastBridge {
             } catch (e: Exception) {
                 _isListening.value = false
                 _voiceStatusMessage.value = "Voice init failed: ${e.message}"
+            }
+        }
+    }
+
+    /**
+     * Monitors vocal gap vs music continuity every 500ms:
+     * - Rule 3: Voice pauses >= 1.6s while harmonium/tabla continues -> prepare for next line in same Shabad.
+     * - Rule 4 & 6: Both voice AND music stop >= 4.5s -> Shabad ended -> unlock and listen longer for new Shabad.
+     */
+    private fun startAcousticWatchdog() {
+        acousticWatchdogJob?.cancel()
+        acousticWatchdogJob = serverScope.launch {
+            while (isActive && keepListeningLoop) {
+                delay(500L)
+                val now = System.currentTimeMillis()
+                val vocalGapMs = now - lastVocalActivityMs
+                val musicGapMs = now - lastMusicActivityMs
+
+                if (isShabadLocked) {
+                    if (vocalGapMs >= 4500L && musicGapMs >= 4500L) {
+                        // Rule 4 & 6: Both singing and music stopped -> New Shabad starting
+                        isShabadLocked = false
+                        wordsBuffer.clear()
+                        _liveRecognizedSpeech.value = ""
+                        _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
+                        _voiceStatusMessage.value = "Shabad ended • Listening longer for next Shabad across all Banis..."
+                    } else if (vocalGapMs >= 1600L && musicGapMs < 1500L && !lineBufferClearedForInterlude) {
+                        // Rule 3: Voice gap detected while music continues -> Next pangti in same Shabad coming
+                        lineBufferClearedForInterlude = true
+                        wordsBuffer.clear()
+                        _kirtanState.value = KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE
+                        _voiceStatusMessage.value = "Music interlude • Ready for next line in same Shabad..."
+                    }
+                }
             }
         }
     }
@@ -224,9 +311,9 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     private fun buildPunjabiIntent(): Intent {
-        // Long discovery listening before Shabad is found; tighter 3-4 word cadence once locked
-        val completeSilenceMs = if (isShabadLocked) 2200L else 4800L
-        val possibleSilenceMs = if (isShabadLocked) 1600L else 3800L
+        // Long capture window when discovering a new Shabad; fast 1.5s commit when locked on ±12 pangtis
+        val completeSilenceMs = if (isShabadLocked) 1500L else 4500L
+        val possibleSilenceMs = if (isShabadLocked) 1100L else 3500L
 
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -242,8 +329,10 @@ object AndroidPlatformServices : PlatformCastBridge {
     override fun stopVoiceListening() {
         keepListeningLoop = false
         restartCycleJob?.cancel()
+        acousticWatchdogJob?.cancel()
         muteSystemBeepTemporarily(550L)
         _isListening.value = false
+        _kirtanState.value = KirtanTrackingState.IDLE
         _voiceStatusMessage.value = "Stopped • Tap green button to listen"
         activityRef?.get()?.runOnUiThread {
             try {

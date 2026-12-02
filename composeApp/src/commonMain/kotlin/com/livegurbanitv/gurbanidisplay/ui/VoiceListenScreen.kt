@@ -71,10 +71,10 @@ fun VoiceListenScreen(
         )
     }
 
-    // Strict >= 70% confidence threshold for both New Shabad (8-15 words) and Next Pangti (initial 2-5 words)
+    // Strict >= 65% threshold for both New Shabad (6–8 -> 15 words) and Same Shabad Next Pangti (initial 2–3 words)
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        if (autoProjectEnabled && top != null && top.confidence >= 0.70f && top.pangti.id != lastAutoProjectedId) {
+        if (autoProjectEnabled && top != null && top.confidence >= 0.65f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             if (!isAnchorLocked) {
                 isAnchorLocked = true
@@ -93,9 +93,9 @@ fun VoiceListenScreen(
     ) {
         Text(
             text = if (isAnchorLocked)
-                "Shabad Locked • Initial 2–5 Words (≥70%)"
+                "Shabad Locked • Initial 2–3 Words (≥65%)"
             else
-                "New Shabad Search ($currentWordCount / 8–15 Words • ≥70%)",
+                "New Shabad Search ($currentWordCount Words • ≥65%)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
@@ -166,9 +166,9 @@ fun VoiceListenScreen(
                     Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
                         text = if (isAnchorLocked)
-                            "Matching initial 2–5 words (≥70%) within ±12 pangtis"
+                            "Matching initial 2–3 words (≥65%) within ±12 pangtis"
                         else
-                            "Matching 8–15 words (≥70%) across all Banis",
+                            "Matching 6–8 words (expands to 15 if needed) at ≥65%",
                         fontSize = 14.sp
                     )
                 }
@@ -206,10 +206,11 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Listening for initial 2–5 words of next pangti (≥70% match)..."
-                else "Listening (${maxOf(0, 8 - currentWordCount)} more words needed for 8–15 word match)..."
+                if (isAnchorLocked) "Listening for initial 2–3 words of next pangti (≥65% match)..."
+                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed for 6–8 word check)..."
+                else "Expanding search up to 15 words for ≥65% match..."
             else
-                "Matched Pangtis (≥70%):",
+                "Matched Pangtis (≥65%):",
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep

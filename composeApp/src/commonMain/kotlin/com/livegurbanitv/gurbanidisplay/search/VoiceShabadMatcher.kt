@@ -27,14 +27,14 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * Strict Two-Stage Kirtan Matcher:
+     * Exact Two-Stage Kirtan Matcher:
      * 1. New Shabad Discovery (mainAnchorShabad == null):
-     *    - Strictly requires 10–12+ words (minimum 10 words, skeleton >= 16 chars)
-     *    - Searches all Banis in verses.json with a strict >= 0.68 confidence threshold.
-     *    - Never fires on 3–4 words.
-     * 2. Locked Shabad Tracking (mainAnchorShabad != null):
-     *    - Uses 4–6 words (minimum 4 words, takes last 6 words)
-     *    - Searches ONLY within ±12 pangtis around mainAnchorLineId (never jumps to random global Shabads).
+     *    - Requires 8 to 15 words (allWords.size >= 8, takes up to 15 words)
+     *    - Matches across all Banis in verses.json ONLY if similarity >= 0.70f (70%).
+     * 2. Same Shabad Next Pangti (mainAnchorShabad != null):
+     *    - Uses initial 2 to 5 words (allWords.size >= 2, takes last 5 words)
+     *    - Compares strictly against the INITIAL words of candidate pangtis within ±12 lines
+     *      and requires >= 0.70f (70%) match.
      */
     fun matchSpokenText(
         spokenText: String,
@@ -54,15 +54,17 @@ object VoiceShabadMatcher {
         if (allWords.isEmpty()) return emptyList()
 
         // =========================================================================
-        // STAGE 2: SHABAD LOCKED -> 4–6 words strictly inside ±12 pangtis
+        // STAGE 2: SAME SHABAD LOCKED -> Initial 2–5 words must match >= 70%
+        //          with initial words of candidate pangtis in ±12 window
         // =========================================================================
         if (mainAnchorShabad != null && mainAnchorShabad.lines.isNotEmpty()) {
-            if (allWords.size < 4) return emptyList()
+            if (allWords.size < 2) return emptyList()
 
-            val windowWords = allWords.takeLast(6) // 4 to 6 words
-            val windowSkeleton = toPhoneticSkeleton(windowWords.joinToString(" "))
-            if (windowSkeleton.length < 6) return emptyList()
+            val spokenInitialWords = allWords.takeLast(5) // 2 to 5 words
+            val spokenSkeleton = toPhoneticSkeleton(spokenInitialWords.joinToString(" "))
+            if (spokenSkeleton.length < 3) return emptyList()
 
+            val wordCountToCompare = spokenInitialWords.size
             val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
             val windowStart = max(0, anchorIdx - 12)
             val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
@@ -70,20 +72,33 @@ object VoiceShabadMatcher {
             val localMatches = ArrayList<VoiceMatchResult>(8)
             for (i in windowStart..windowEnd) {
                 val candidate = mainAnchorShabad.lines[i]
-                val rawScore = scorePangtiDirect(windowSkeleton, candidate.gurmukhi, candidate.transliteration)
-                if (rawScore >= 0.48f) {
-                    val isNewLine = candidate.id != activeDisplayedLineId
-                    val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
-                    val boost = when {
-                        isNewLine && isRahao -> 0.26f
-                        isNewLine -> 0.24f
-                        else -> 0.06f
-                    }
-                    val finalScore = (rawScore + boost).coerceAtMost(0.99f)
+                // Extract the initial words of the candidate pangti (matching 2–5 initial words)
+                val candidateInitialGurmukhi = candidate.gurmukhi
+                    .split(Regex("\\s+"))
+                    .filter { it.isNotBlank() && !it.startsWith("॥") }
+                    .take(wordCountToCompare + 1)
+                    .joinToString(" ")
+
+                val candidateInitialRoman = candidate.transliteration
+                    .split(Regex("\\s+"))
+                    .filter { it.isNotBlank() && !it.startsWith("||") }
+                    .take(wordCountToCompare + 1)
+                    .joinToString(" ")
+
+                val initialScore = scorePangtiInitials(
+                    spokenSkeleton = spokenSkeleton,
+                    initialGurmukhi = candidateInitialGurmukhi,
+                    initialTranslit = candidateInitialRoman
+                )
+
+                // Strict >= 70% match on initial words
+                if (initialScore >= 0.70f) {
+                    // Tiny tie-breaker (+0.01) only to prefer advancing to a new line over staying on the same line
+                    val tieBreaker = if (candidate.id != activeDisplayedLineId) 0.01f else 0.0f
                     localMatches.add(
                         VoiceMatchResult(
                             pangti = candidate,
-                            confidence = finalScore,
+                            confidence = (initialScore + tieBreaker).coerceAtMost(1.0f),
                             matchedFromPdf = candidate.id >= 800000L,
                             isLocalWindowMatch = true
                         )
@@ -91,18 +106,17 @@ object VoiceShabadMatcher {
                 }
             }
 
-            // Strictly stay within ±12 pangtis while locked (never leak into global wrong Shabads)
             return localMatches.sortedByDescending { it.confidence }.take(topK)
         }
 
         // =========================================================================
-        // STAGE 1: NEW SHABAD DISCOVERY -> Strictly requires 10–12+ words
+        // STAGE 1: NEW SHABAD DISCOVERY -> 8 to 15 words, strict >= 70% match
         // =========================================================================
-        if (allWords.size < 10) return emptyList()
+        if (allWords.size < 8) return emptyList()
 
-        val discoveryWords = allWords.takeLast(14)
+        val discoveryWords = allWords.takeLast(15) // 8 to 15 words
         val discoverySkeleton = toPhoneticSkeleton(discoveryWords.joinToString(" "))
-        if (discoverySkeleton.length < 16) return emptyList()
+        if (discoverySkeleton.length < 12) return emptyList()
 
         val globalResults = ArrayList<VoiceMatchResult>(12)
 
@@ -111,7 +125,7 @@ object VoiceShabadMatcher {
                 slidingSimilarity(discoverySkeleton, gurmukhiSkeletonCache[i]),
                 if (romanSkeletonCache[i].isNotEmpty()) slidingSimilarity(discoverySkeleton, romanSkeletonCache[i]) else 0f
             )
-            if (score >= 0.65f) {
+            if (score >= 0.70f) {
                 globalResults.add(
                     VoiceMatchResult(
                         pangti = corpus[i],
@@ -124,8 +138,13 @@ object VoiceShabadMatcher {
         }
 
         pdfLines.forEachIndexed { idx, pdfLine ->
-            val score = scorePangtiDirect(discoverySkeleton, pdfLine.text, pdfLine.pronunciation)
-            if (score >= 0.65f) {
+            val targetG = toPhoneticSkeleton(pdfLine.text)
+            val targetR = toPhoneticSkeleton(pdfLine.pronunciation)
+            val score = max(
+                slidingSimilarity(discoverySkeleton, targetG),
+                if (targetR.isNotEmpty()) slidingSimilarity(discoverySkeleton, targetR) else 0f
+            )
+            if (score >= 0.70f) {
                 val syntheticPangti = Pangti(
                     id = 800000L + idx,
                     shabadId = 800000 + idx,
@@ -151,13 +170,31 @@ object VoiceShabadMatcher {
         return globalResults.sortedByDescending { it.confidence }.take(topK)
     }
 
-    private fun scorePangtiDirect(spokenSkeleton: String, gurmukhi: String, transliteration: String): Float {
-        val targetG = toPhoneticSkeleton(gurmukhi)
-        val targetR = toPhoneticSkeleton(transliteration)
+    /**
+     * Compares spoken 2-5 words directly against the start (initial words) of the candidate line.
+     */
+    private fun scorePangtiInitials(
+        spokenSkeleton: String,
+        initialGurmukhi: String,
+        initialTranslit: String
+    ): Float {
+        val targetG = toPhoneticSkeleton(initialGurmukhi)
+        val targetR = toPhoneticSkeleton(initialTranslit)
         return max(
-            slidingSimilarity(spokenSkeleton, targetG),
-            if (targetR.isNotEmpty()) slidingSimilarity(spokenSkeleton, targetR) else 0f
+            prefixAlignedSimilarity(spokenSkeleton, targetG),
+            if (targetR.isNotEmpty()) prefixAlignedSimilarity(spokenSkeleton, targetR) else 0f
         )
+    }
+
+    private fun prefixAlignedSimilarity(spoken: String, candidateStart: String): Float {
+        if (spoken.isEmpty() || candidateStart.isEmpty()) return 0f
+        if (candidateStart.startsWith(spoken)) return 0.98f
+        if (spoken.startsWith(candidateStart) && candidateStart.length >= 4) return 0.92f
+
+        // Compare against prefix slice of candidateStart matching spoken length (±2 chars)
+        val compareLen = min(candidateStart.length, spoken.length + 2)
+        val prefixSlice = candidateStart.substring(0, compareLen)
+        return normalizedLevenshtein(spoken, prefixSlice)
     }
 
     fun toPhoneticSkeleton(input: String): String {
@@ -203,7 +240,7 @@ object VoiceShabadMatcher {
     private fun slidingSimilarity(query: String, target: String): Float {
         if (query.isEmpty() || target.isEmpty()) return 0f
         if (target.contains(query)) return 0.96f
-        if (query.contains(target) && target.length >= 6) return 0.90f
+        if (query.contains(target) && target.length >= 8) return 0.90f
 
         val qLen = query.length
         if (target.length <= qLen + 3) {

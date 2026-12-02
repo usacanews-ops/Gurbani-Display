@@ -4,6 +4,13 @@ import androidx.compose.ui.text.font.FontFamily
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import kotlinx.coroutines.flow.StateFlow
 
+enum class KirtanTrackingState {
+    IDLE,
+    GLOBAL_DISCOVERY_LONG,    // Searching all Banis (long phrase) for a new Shabad
+    LOCKED_SHABAD_FAST_3_4,   // Main Shabad found -> matching 3-4 words in ±12 pangtis
+    MUSIC_INTERLUDE_NEXT_LINE // Voice paused, tabla/harmonium playing -> ready for next line in same Shabad
+}
+
 interface PlatformCastBridge {
     val isServerRunning: StateFlow<Boolean>
     val serverUrl: StateFlow<String>
@@ -12,6 +19,7 @@ interface PlatformCastBridge {
     val isListening: StateFlow<Boolean>
     val liveRecognizedSpeech: StateFlow<String>
     val voiceStatusMessage: StateFlow<String>
+    val kirtanState: StateFlow<KirtanTrackingState>
 
     fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
@@ -34,7 +42,8 @@ interface PlatformCastBridge {
 
     fun startVoiceListening()
     fun stopVoiceListening()
-    fun setShabadLockedMode(isLocked: Boolean) {}
+    fun notifyMainShabadLocked(isLocked: Boolean) {}
+    fun forceNewShabadSearch() {}
 
     fun savePersistedPdfCache(serializedData: String) {}
     fun loadPersistedPdfCache(): String = ""

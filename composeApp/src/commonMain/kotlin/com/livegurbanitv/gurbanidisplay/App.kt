@@ -35,7 +35,7 @@ fun App() {
     }
 
     LaunchedEffect(Unit) {
-        castBridge.startLocalDisplayServer(8080)
+        castBridge.startLocalDisplayServer(51430)
         withContext(Dispatchers.Default) {
             val syncedJson = castBridge.loadPersistedVersesJson()
             if (syncedJson.isNotBlank()) {
@@ -120,6 +120,8 @@ fun App() {
                     0 -> VoiceListenScreen(
                         searchEngine = searchEngine,
                         pdfAiEngine = pdfAiEngine,
+                        activeShabad = activeShabad,
+                        currentLineId = selectedLineId,
                         castBridge = castBridge,
                         onShabadGuessed = { pangti, autoProject ->
                             if (pangti.id >= 800000L) {

@@ -616,7 +616,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         return fallbackIp ?: "192.168.43.1"
     }
 
-    private fun buildProjectorHtml(): String {
+   private fun buildProjectorHtml(): String {
         return """
 <!DOCTYPE html>
 <html lang="pa">
@@ -637,7 +637,7 @@ object AndroidPlatformServices : PlatformCastBridge {
     justify-content: center;
     align-items: center;
     text-align: center;
-    padding: 4vw;
+    padding: 4vw 4vw 8vh 4vw;
     overflow: hidden;
   }
   #gurmukhi {
@@ -663,12 +663,21 @@ object AndroidPlatformServices : PlatformCastBridge {
     max-width: 90vw;
     margin-bottom: 1.2vh;
   }
+  #brand-left {
+    position: fixed;
+    bottom: 2.2vh;
+    left: 3vw;
+    font-size: 1.8vw;
+    font-weight: 700;
+    color: #0F2942;
+  }
   #meta {
     position: fixed;
-    bottom: 2vh;
+    bottom: 2.2vh;
     right: 3vw;
-    font-size: 1.3vw;
-    color: #475569;
+    font-size: 2.2vw;
+    font-weight: 700;
+    color: #1E293B;
   }
 </style>
 </head>
@@ -678,7 +687,8 @@ object AndroidPlatformServices : PlatformCastBridge {
     <div id="pronunciation">ikOankaar satigur prasaad ||</div>
     <div id="meanings"></div>
   </div>
-  <div id="meta">Live Gurbani TV</div>
+  <div id="brand-left">Live Gurbani TV</div>
+  <div id="meta">Ang 1</div>
 <script>
   function connect() {
     const ws = new WebSocket('ws://' + location.host + '/live');

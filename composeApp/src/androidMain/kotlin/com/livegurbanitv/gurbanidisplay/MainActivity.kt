@@ -3,6 +3,7 @@ package com.livegurbanitv.gurbanidisplay
 import android.Manifest
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,6 +40,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Keeps the screen awake while the app is open (allows dimming, prevents sleep/lock)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         PDFBoxResourceLoader.init(applicationContext)
 
         AndroidPlatformServices.attachActivity(
@@ -61,6 +65,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AndroidPlatformServices.refreshServerIpAddress()
     }
 }

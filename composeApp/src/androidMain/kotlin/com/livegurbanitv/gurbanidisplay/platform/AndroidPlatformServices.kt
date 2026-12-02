@@ -77,6 +77,10 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var muteRestoreJob: Job? = null
+    private var restartCycleJob: Job? = null
+    private var keepListeningLoop = false
+    private var isShabadLocked = false
+    private val rollingWordsBuffer = ArrayDeque<String>()
 
     fun attachActivity(
         activity: Activity,
@@ -93,16 +97,12 @@ object AndroidPlatformServices : PlatformCastBridge {
         micRequester = requestMic
     }
 
-    fun onMicPermissionGranted() {
-        startVoiceListening()
+    override fun setShabadLockedMode(isLocked: Boolean) {
+        isShabadLocked = isLocked
     }
 
-    private fun trimToRecentWords(raw: String, maxWords: Int = 7): String {
-        return raw.trim()
-            .split(Regex("\\s+"))
-            .filter { it.isNotBlank() }
-            .takeLast(maxWords)
-            .joinToString(" ")
+    fun onMicPermissionGranted() {
+        startVoiceListening()
     }
 
     override fun startVoiceListening() {
@@ -117,7 +117,11 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        muteSystemBeepTemporarily(450L)
+        keepListeningLoop = true
+        _isListening.value = true
+        rollingWordsBuffer.clear()
+        _liveRecognizedSpeech.value = ""
+        muteSystemBeepTemporarily(550L)
 
         act.runOnUiThread {
             try {
@@ -125,20 +129,21 @@ object AndroidPlatformServices : PlatformCastBridge {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
-                            _isListening.value = true
-                            _voiceStatusMessage.value = "Listening (5–8 word fast window)..."
+                            _voiceStatusMessage.value = if (isShabadLocked)
+                                "Tracking ±10 pangtis (3–4 words)..."
+                            else
+                                "Listening long to find Shabad..."
                         }
 
                         override fun onBeginningOfSpeech() {
-                            _voiceStatusMessage.value = "Hearing voice..."
+                            _voiceStatusMessage.value = "Hearing Kirtan / voice..."
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {}
                         override fun onBufferReceived(buffer: ByteArray?) {}
 
                         override fun onEndOfSpeech() {
-                            muteSystemBeepTemporarily(450L)
-                            _voiceStatusMessage.value = "Matching Shabad..."
+                            muteSystemBeepTemporarily(550L)
                         }
 
                         override fun onPartialResults(partialResults: Bundle?) {
@@ -146,51 +151,55 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                                 ?.firstOrNull()
                             if (!best.isNullOrBlank()) {
-                                _liveRecognizedSpeech.value = trimToRecentWords(best, maxWords = 7)
+                                val combined = (rollingWordsBuffer.toList() + best)
+                                    .joinToString(" ")
+                                    .split(Regex("\\s+"))
+                                    .filter { it.isNotBlank() }
+                                    .takeLast(15)
+                                    .joinToString(" ")
+                                _liveRecognizedSpeech.value = combined
                             }
                         }
 
                         override fun onResults(results: Bundle?) {
-                            muteSystemBeepTemporarily(450L)
-                            _isListening.value = false
-                            val candidates = results
+                            muteSystemBeepTemporarily(550L)
+                            val best = results
                                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                ?.firstOrNull()
                                 .orEmpty()
-                            val best = candidates.firstOrNull().orEmpty().trim()
+                                .trim()
+
                             if (best.isNotEmpty()) {
-                                _liveRecognizedSpeech.value = trimToRecentWords(best, maxWords = 7)
-                                _voiceStatusMessage.value = "Matched! Tap green button again for next Shabad."
+                                best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
+                                    rollingWordsBuffer.addLast(w)
+                                    while (rollingWordsBuffer.size > 15) rollingWordsBuffer.removeFirst()
+                                }
+                                _liveRecognizedSpeech.value = rollingWordsBuffer.joinToString(" ")
+                            }
+
+                            if (keepListeningLoop) {
+                                scheduleNextSilentCycle(350L)
                             } else {
-                                _voiceStatusMessage.value = "No words caught. Tap button to listen again."
+                                _isListening.value = false
                             }
                         }
 
                         override fun onError(error: Int) {
-                            muteSystemBeepTemporarily(450L)
-                            _isListening.value = false
-                            _voiceStatusMessage.value = when (error) {
-                                SpeechRecognizer.ERROR_NO_MATCH -> "Could not hear clearly. Tap button and speak closer."
-                                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap button to try again."
-                                SpeechRecognizer.ERROR_NETWORK,
-                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error. Check internet or offline Punjabi pack."
-                                else -> "Ready • Tap green button to listen"
+                            muteSystemBeepTemporarily(550L)
+                            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                                stopVoiceListening()
+                                return
+                            }
+                            if (keepListeningLoop) {
+                                scheduleNextSilentCycle(650L)
+                            } else {
+                                _isListening.value = false
                             }
                         }
 
                         override fun onEvent(eventType: Int, params: Bundle?) {}
                     })
-
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
-                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                        // Shorter silence window so 5-8 word phrases commit rapidly without accumulating 15-20 words
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
-                    }
-                    startListening(intent)
+                    startListening(buildPunjabiIntent())
                 }
             } catch (e: Exception) {
                 _isListening.value = false
@@ -199,8 +208,41 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
     }
 
+    private fun scheduleNextSilentCycle(delayMs: Long) {
+        restartCycleJob?.cancel()
+        restartCycleJob = serverScope.launch {
+            delay(delayMs)
+            if (!keepListeningLoop) return@launch
+            muteSystemBeepTemporarily(550L)
+            withContext(Dispatchers.Main) {
+                try {
+                    speechRecognizer?.cancel()
+                    speechRecognizer?.startListening(buildPunjabiIntent())
+                } catch (_: Exception) { }
+            }
+        }
+    }
+
+    private fun buildPunjabiIntent(): Intent {
+        // Long discovery listening before Shabad is found; tighter 3-4 word cadence once locked
+        val completeSilenceMs = if (isShabadLocked) 2200L else 4800L
+        val possibleSilenceMs = if (isShabadLocked) 1600L else 3800L
+
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
+        }
+    }
+
     override fun stopVoiceListening() {
-        muteSystemBeepTemporarily(450L)
+        keepListeningLoop = false
+        restartCycleJob?.cancel()
+        muteSystemBeepTemporarily(550L)
         _isListening.value = false
         _voiceStatusMessage.value = "Stopped • Tap green button to listen"
         activityRef?.get()?.runOnUiThread {

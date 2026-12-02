@@ -2,74 +2,121 @@ package com.livegurbanitv.gurbanidisplay.search
 
 import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.PdfIndexedLine
+import com.livegurbanitv.gurbanidisplay.model.Shabad
 import kotlin.math.max
 import kotlin.math.min
 
 data class VoiceMatchResult(
     val pangti: Pangti,
     val confidence: Float,
-    val matchedFromPdf: Boolean = false
+    val matchedFromPdf: Boolean = false,
+    val isNextLinePrediction: Boolean = false
 )
 
 object VoiceShabadMatcher {
 
+    /**
+     * Evaluates strictly on the latest 5–8 words (minimum 2 words) so old words
+     * from the previous pangti never dilute the current pangti match.
+     */
     fun matchSpokenText(
         spokenText: String,
         corpus: List<Pangti>,
         pdfLines: List<PdfIndexedLine> = emptyList(),
+        activeShabad: Shabad? = null,
+        currentLineId: Long? = null,
         topK: Int = 5
     ): List<VoiceMatchResult> {
-        // Use the most recent ~12 words from the rolling Kirtan stream so slow singing aligns cleanly
-        val recentWords = spokenText.trim().split(Regex("\\s+")).takeLast(12).joinToString(" ")
-        val spokenSkeleton = toPhoneticSkeleton(recentWords)
-        if (spokenSkeleton.length < 3) return emptyList()
+        val recentWords = spokenText.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .takeLast(7) // Strict 5–8 word window
 
-        val results = mutableListOf<VoiceMatchResult>()
+        if (recentWords.isEmpty()) return emptyList()
 
-        // 1. Match against built-in/synced corpus
-        for (pangti in corpus) {
-            val targetGurmukhi = toPhoneticSkeleton(pangti.gurmukhi)
-            val targetRoman = toPhoneticSkeleton(pangti.transliteration)
-            val score = max(
-                slidingSimilarity(spokenSkeleton, targetGurmukhi),
-                slidingSimilarity(spokenSkeleton, targetRoman)
-            )
-            if (score >= 0.42f) {
-                results.add(VoiceMatchResult(pangti = pangti, confidence = score, matchedFromPdf = false))
+        val recentPhrase = recentWords.joinToString(" ")
+        val spokenSkeleton = toPhoneticSkeleton(recentPhrase)
+        if (spokenSkeleton.length < 2) return emptyList()
+
+        val results = LinkedHashMap<Long, VoiceMatchResult>()
+
+        // 1. FAST CONTEXTUAL WINDOW: Check active Shabad's upcoming 5 lines + Rahao first
+        if (activeShabad != null && activeShabad.lines.isNotEmpty()) {
+            val curIdx = activeShabad.lines.indexOfFirst { it.id == currentLineId }.coerceAtLeast(0)
+            val windowStart = max(0, curIdx - 2)
+            val windowEnd = min(activeShabad.lines.lastIndex, curIdx + 6)
+
+            for (i in windowStart..windowEnd) {
+                val candidate = activeShabad.lines[i]
+                val isUpcoming = i in (curIdx + 1)..(curIdx + 5)
+                val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
+
+                val rawScore = scorePangti(spokenSkeleton, candidate.gurmukhi, candidate.transliteration)
+                if (rawScore >= 0.44f) {
+                    val contextBoost = when {
+                        isUpcoming -> 0.34f
+                        isRahao -> 0.25f
+                        i == curIdx -> 0.05f
+                        else -> 0.18f
+                    }
+                    val boosted = (rawScore + contextBoost).coerceAtMost(0.99f)
+                    results[candidate.id] = VoiceMatchResult(
+                        pangti = candidate,
+                        confidence = boosted,
+                        matchedFromPdf = candidate.id >= 800000L,
+                        isNextLinePrediction = isUpcoming || isRahao
+                    )
+                }
+            }
+
+            val bestContext = results.values.maxByOrNull { it.confidence }
+            if (bestContext != null && bestContext.confidence >= 0.72f) {
+                return results.values.sortedByDescending { it.confidence }.take(topK)
             }
         }
 
-        // 2. Match against embedded Sri Guru Granth Sahib Ji Darpan PDF (both Gurmukhi & English Pronunciation)
+        // 2. GLOBAL CORPUS SEARCH (verses.json)
+        for (pangti in corpus) {
+            if (results.containsKey(pangti.id)) continue
+            val score = scorePangti(spokenSkeleton, pangti.gurmukhi, pangti.transliteration)
+            if (score >= 0.54f) {
+                results[pangti.id] = VoiceMatchResult(pangti = pangti, confidence = score, matchedFromPdf = false)
+            }
+        }
+
+        // 3. LOADED PDF SEARCH
         pdfLines.forEachIndexed { idx, pdfLine ->
-            val targetGurmukhi = toPhoneticSkeleton(pdfLine.text)
-            val targetPron = toPhoneticSkeleton(pdfLine.pronunciation)
-            val score = max(
-                slidingSimilarity(spokenSkeleton, targetGurmukhi),
-                if (targetPron.isNotEmpty()) slidingSimilarity(spokenSkeleton, targetPron) else 0f
-            )
-            if (score >= 0.44f) {
+            val id = 800000L + idx
+            if (results.containsKey(id)) return@forEachIndexed
+            val score = scorePangti(spokenSkeleton, pdfLine.text, pdfLine.pronunciation)
+            if (score >= 0.54f) {
                 val syntheticPangti = Pangti(
-                    id = 800000L + idx,
+                    id = id,
                     shabadId = 800000 + idx,
                     ang = pdfLine.pageNumber,
                     source = pdfLine.docTitle,
-                    raag = "Darpan Page ${pdfLine.pageNumber}",
+                    raag = "Page ${pdfLine.pageNumber}",
                     gurmukhi = pdfLine.text,
                     transliteration = pdfLine.pronunciation,
                     englishTranslation = pdfLine.meaning,
                     meanings = mapOf("en" to pdfLine.meaning)
                 )
-                results.add(VoiceMatchResult(pangti = syntheticPangti, confidence = score, matchedFromPdf = true))
+                results[id] = VoiceMatchResult(pangti = syntheticPangti, confidence = score, matchedFromPdf = true)
             }
         }
 
-        return results.sortedByDescending { it.confidence }.take(topK)
+        return results.values.sortedByDescending { it.confidence }.take(topK)
     }
 
-    /**
-     * Collapses slow Kirtan alaaps, stretched vowels, and repeated syllables
-     * into a clean consonant skeleton.
-     */
+    private fun scorePangti(spokenSkeleton: String, gurmukhi: String, transliteration: String): Float {
+        val targetG = toPhoneticSkeleton(gurmukhi)
+        val targetR = toPhoneticSkeleton(transliteration)
+        return max(
+            slidingSimilarity(spokenSkeleton, targetG),
+            if (targetR.isNotEmpty()) slidingSimilarity(spokenSkeleton, targetR) else 0f
+        )
+    }
+
     fun toPhoneticSkeleton(input: String): String {
         val sb = StringBuilder()
         var prevChar = '\u0000'
@@ -99,7 +146,6 @@ object VoiceShabadMatcher {
                 else -> '\u0000'
             }
             if (mapped != '\u0000' && mapped != prevChar) {
-                // Also collapse repeated 2-consonant alaap oscillations (e.g., "rgrg" -> "rg")
                 val candidateTwo = "$prevChar$mapped"
                 if (candidateTwo != prevTwo) {
                     sb.append(mapped)
@@ -114,15 +160,15 @@ object VoiceShabadMatcher {
     private fun slidingSimilarity(query: String, target: String): Float {
         if (query.isEmpty() || target.isEmpty()) return 0f
         if (target.contains(query)) return 0.96f
-        if (query.contains(target) && target.length >= 4) return 0.90f
+        if (query.contains(target) && target.length >= 3) return 0.90f
 
         val qLen = query.length
-        if (target.length <= qLen + 3) {
+        if (target.length <= qLen + 2) {
             return normalizedLevenshtein(query, target)
         }
 
         var best = 0f
-        val step = max(1, qLen / 4)
+        val step = max(1, qLen / 3)
         var i = 0
         while (i <= target.length - qLen) {
             val window = target.substring(i, min(target.length, i + qLen + 2))

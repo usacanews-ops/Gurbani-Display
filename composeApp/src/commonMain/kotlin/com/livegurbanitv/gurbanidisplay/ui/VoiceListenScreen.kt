@@ -41,6 +41,11 @@ fun VoiceListenScreen(
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
 
+    // Inform platform voice engine whether a Shabad is already locked (3-4 word ±10 mode vs long discovery mode)
+    LaunchedEffect(activeShabad) {
+        castBridge.setShabadLockedMode(activeShabad != null)
+    }
+
     val guesses = remember(spokenText, activeShabad, currentLineId) {
         VoiceShabadMatcher.matchSpokenText(
             spokenText = spokenText,
@@ -51,10 +56,10 @@ fun VoiceListenScreen(
         )
     }
 
-    // Fast 2-3 word auto-advance onto Big TV (64%+ threshold with active Shabad boost)
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        if (autoProjectEnabled && top != null && top.confidence >= 0.64f && top.pangti.id != lastAutoProjectedId) {
+        val threshold = if (activeShabad != null && top?.isLocalWindowMatch == true) 0.65f else 0.68f
+        if (autoProjectEnabled && top != null && top.confidence >= threshold && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
             onShabadGuessed(top.pangti, true)
         }
@@ -67,7 +72,10 @@ fun VoiceListenScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Voice Shabad Search (2–3 Word Fast Predict)",
+            text = if (activeShabad == null)
+                "Listen: Finding Shabad (Long Mode)"
+            else
+                "Listen: Tracking ±10 Pangtis (3–4 Word Mode)",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
@@ -110,8 +118,14 @@ fun VoiceListenScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Show Next Line on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
-                    Text("Predicts next pangti from 2–3 spoken words", fontSize = 14.sp)
+                    Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
+                    Text(
+                        text = if (activeShabad == null)
+                            "Listens long until initial Shabad is found"
+                        else
+                            "Tracking 3–4 words across ±10 pangtis (expands if needed)",
+                        fontSize = 14.sp
+                    )
                 }
                 Switch(
                     checked = autoProjectEnabled,
@@ -137,7 +151,7 @@ fun VoiceListenScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Speak or sing 2–3 words of any pangti..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Tap green button to start silent background listening..." else "\"$spokenText\"",
                     color = Color.White,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.Medium
@@ -146,7 +160,7 @@ fun VoiceListenScreen(
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Predicted Shabads will appear below:" else "Predicted Pangtis (Tap to Display):",
+            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Matched Pangtis (Tap to Display):",
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -163,7 +177,7 @@ fun VoiceListenScreen(
                         .fillMaxWidth()
                         .clickable { onShabadGuessed(match.pangti, false) },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 64) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = if (pct >= 65) BorderStroke(2.dp, EmeraldLive) else null,
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -172,19 +186,19 @@ fun VoiceListenScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (match.isNextLinePrediction)
-                                    "NEXT IN SHABAD • Ang ${match.pangti.ang}"
+                                text = if (match.isLocalWindowMatch)
+                                    "±10 SHABAD WINDOW • Ang ${match.pangti.ang}"
                                 else
                                     "${match.pangti.source} • Ang ${match.pangti.ang}",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (match.isNextLinePrediction) EmeraldLive else SaffronPrimary
+                                color = if (match.isLocalWindowMatch) EmeraldLive else SaffronPrimary
                             )
                             Text(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 64) EmeraldLive else NavyDeep
+                                color = if (pct >= 65) EmeraldLive else NavyDeep
                             )
                         }
                         Spacer(Modifier.height(6.dp))

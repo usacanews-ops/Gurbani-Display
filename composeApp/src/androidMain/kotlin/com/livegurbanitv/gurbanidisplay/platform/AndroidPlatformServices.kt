@@ -109,8 +109,9 @@ object AndroidPlatformServices : PlatformCastBridge {
     override fun notifyMainShabadLocked(isLocked: Boolean) {
         isShabadLocked = isLocked
         if (isLocked) {
+            wordsBuffer.clear()
             _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
-            _voiceStatusMessage.value = "Main Shabad Locked • Matching 3–4 words in ±12 pangtis"
+            _voiceStatusMessage.value = "Main Shabad Locked • Tracking 4–6 words in ±12 pangtis"
         } else {
             _kirtanState.value = if (_isListening.value) KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
         }
@@ -121,7 +122,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-        _voiceStatusMessage.value = "New Shabad Mode • Listening longer across all Banis..."
+        _voiceStatusMessage.value = "New Shabad Mode • Listening for 10–12 words across all Banis..."
     }
 
     fun onMicPermissionGranted() {
@@ -162,11 +163,11 @@ object AndroidPlatformServices : PlatformCastBridge {
                         override fun onReadyForSpeech(params: Bundle?) {
                             _voiceStatusMessage.value = when (_kirtanState.value) {
                                 KirtanTrackingState.LOCKED_SHABAD_FAST_3_4 ->
-                                    "Shabad Locked • Tracking 3–4 words in ±12 pangtis..."
+                                    "Shabad Locked • Tracking 4–6 words in ±12 pangtis..."
                                 KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE ->
-                                    "Music playing • Ready for next pangti in Shabad..."
+                                    "Music playing • Ready for next 4–6 words in Shabad..."
                                 else ->
-                                    "Listening to find Shabad across all Banis..."
+                                    "Listening for 10–12 words to find Shabad across all Banis..."
                             }
                         }
 
@@ -180,7 +181,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                         }
 
                         override fun onRmsChanged(rmsdB: Float) {
-                            // Harmonium / Tabla interlude typically registers > 2.2 dB above room noise floor
                             if (rmsdB > 2.2f) {
                                 lastMusicActivityMs = System.currentTimeMillis()
                             }
@@ -199,7 +199,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (!best.isNullOrBlank()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = if (isShabadLocked) 4 else 15
+                                val maxKeep = if (isShabadLocked) 6 else 14
                                 val combined = (wordsBuffer.toList() + best)
                                     .joinToString(" ")
                                     .split(Regex("\\s+"))
@@ -221,7 +221,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (best.isNotEmpty()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = if (isShabadLocked) 4 else 15
+                                val maxKeep = if (isShabadLocked) 6 else 14
                                 best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
                                     wordsBuffer.addLast(w)
                                     while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
@@ -230,7 +230,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                             }
 
                             if (keepListeningLoop) {
-                                // Ultra-fast 150ms restart so zero syllables are missed between pangtis
                                 scheduleNextSilentCycle(150L)
                             } else {
                                 _isListening.value = false
@@ -261,11 +260,6 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
     }
 
-    /**
-     * Monitors vocal gap vs music continuity every 500ms:
-     * - Rule 3: Voice pauses >= 1.6s while harmonium/tabla continues -> prepare for next line in same Shabad.
-     * - Rule 4 & 6: Both voice AND music stop >= 4.5s -> Shabad ended -> unlock and listen longer for new Shabad.
-     */
     private fun startAcousticWatchdog() {
         acousticWatchdogJob?.cancel()
         acousticWatchdogJob = serverScope.launch {
@@ -276,19 +270,19 @@ object AndroidPlatformServices : PlatformCastBridge {
                 val musicGapMs = now - lastMusicActivityMs
 
                 if (isShabadLocked) {
-                    if (vocalGapMs >= 4500L && musicGapMs >= 4500L) {
-                        // Rule 4 & 6: Both singing and music stopped -> New Shabad starting
+                    if (vocalGapMs >= 8000L && musicGapMs >= 8000L) {
+                        // Full 8s silence (both vocals and music stopped) -> New Shabad starting
                         isShabadLocked = false
                         wordsBuffer.clear()
                         _liveRecognizedSpeech.value = ""
                         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-                        _voiceStatusMessage.value = "Shabad ended • Listening longer for next Shabad across all Banis..."
-                    } else if (vocalGapMs >= 1600L && musicGapMs < 1500L && !lineBufferClearedForInterlude) {
-                        // Rule 3: Voice gap detected while music continues -> Next pangti in same Shabad coming
+                        _voiceStatusMessage.value = "Shabad ended • Listening for 10–12 words of next Shabad..."
+                    } else if (vocalGapMs >= 1800L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
+                        // Voice paused while music continues -> Next line in same Shabad coming
                         lineBufferClearedForInterlude = true
                         wordsBuffer.clear()
                         _kirtanState.value = KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE
-                        _voiceStatusMessage.value = "Music interlude • Ready for next line in same Shabad..."
+                        _voiceStatusMessage.value = "Music interlude • Ready for next 4–6 words in Shabad..."
                     }
                 }
             }
@@ -311,9 +305,8 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     private fun buildPunjabiIntent(): Intent {
-        // Long capture window when discovering a new Shabad; fast 1.5s commit when locked on ±12 pangtis
-        val completeSilenceMs = if (isShabadLocked) 1500L else 4500L
-        val possibleSilenceMs = if (isShabadLocked) 1100L else 3500L
+        val completeSilenceMs = if (isShabadLocked) 1800L else 5500L
+        val possibleSilenceMs = if (isShabadLocked) 1300L else 4200L
 
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)

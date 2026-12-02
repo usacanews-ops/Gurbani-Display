@@ -15,43 +15,64 @@ data class VoiceMatchResult(
 
 object VoiceShabadMatcher {
 
+    // Pre-computed phonetic skeleton cache for sub-millisecond matching across 60,400+ verses
+    private var cachedCorpusSize = -1
+    private var gurmukhiSkeletonCache = emptyArray<String>()
+    private var romanSkeletonCache = emptyArray<String>()
+
+    private fun ensureCache(corpus: List<Pangti>) {
+        if (cachedCorpusSize == corpus.size) return
+        cachedCorpusSize = corpus.size
+        gurmukhiSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].gurmukhi) }
+        romanSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].transliteration) }
+    }
+
     /**
-     * Two-phase Kirtan matcher:
-     * Phase 1 (No Shabad locked yet): Uses long buffer (up to 15 words) across full corpus to find the Shabad.
-     * Phase 2 (Shabad locked): Checks the latest 3-4 words against previous 10 and next 10 pangtis (±10).
-     *          If not found in ±10 pangtis, automatically uses more words (up to 15 words) to search globally.
+     * Sub-millisecond Kirtan Matcher:
+     * - When mainAnchorShabad is locked: matches the latest 3-4 words strictly against
+     *   the ±12 pangti window around the Main Shabad line (instant microsecond switch).
+     * - When no Shabad is locked (new Shabad started or music+voice stopped):
+     *   listens longer (up to 15 words) and searches all Banis in verses.json.
      */
     fun matchSpokenText(
         spokenText: String,
         corpus: List<Pangti>,
         pdfLines: List<PdfIndexedLine> = emptyList(),
-        activeShabad: Shabad? = null,
-        currentLineId: Long? = null,
+        mainAnchorShabad: Shabad? = null,
+        mainAnchorLineId: Long? = null,
+        activeDisplayedLineId: Long? = null,
         topK: Int = 5
     ): List<VoiceMatchResult> {
+        ensureCache(corpus)
+
         val allWords = spokenText.trim()
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
 
         if (allWords.isEmpty()) return emptyList()
 
-        // PHASE 2: Shabad is already found & locked -> check 3-4 words in ±10 pangtis first
-        if (activeShabad != null && activeShabad.lines.isNotEmpty()) {
-            val shortWords = allWords.takeLast(4) // 3-4 words
-            val shortSkeleton = toPhoneticSkeleton(shortWords.joinToString(" "))
+        // MODE A: Main Shabad is locked -> Fast 3-4 word match inside ±12 pangtis around Main Shabad
+        if (mainAnchorShabad != null && mainAnchorShabad.lines.isNotEmpty()) {
+            val fastWords = allWords.takeLast(4) // 3-4 words
+            val fastSkeleton = toPhoneticSkeleton(fastWords.joinToString(" "))
 
-            if (shortSkeleton.length >= 2) {
-                val curIdx = activeShabad.lines.indexOfFirst { it.id == currentLineId }.coerceAtLeast(0)
-                val windowStart = max(0, curIdx - 10)
-                val windowEnd = min(activeShabad.lines.lastIndex, curIdx + 10)
+            if (fastSkeleton.length >= 2) {
+                val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
+                val windowStart = max(0, anchorIdx - 12)
+                val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
 
-                val localMatches = ArrayList<VoiceMatchResult>()
+                val localMatches = ArrayList<VoiceMatchResult>(8)
                 for (i in windowStart..windowEnd) {
-                    val candidate = activeShabad.lines[i]
-                    val rawScore = scorePangti(shortSkeleton, candidate.gurmukhi, candidate.transliteration)
-                    if (rawScore >= 0.45f) {
-                        val isAdjacent = i != curIdx
-                        val boost = if (isAdjacent) 0.28f else 0.05f
+                    val candidate = mainAnchorShabad.lines[i]
+                    val rawScore = scorePangtiDirect(fastSkeleton, candidate.gurmukhi, candidate.transliteration)
+                    if (rawScore >= 0.44f) {
+                        val isNewLine = candidate.id != activeDisplayedLineId
+                        val isRahao = candidate.gurmukhi.contains("ਰਹਾਉ")
+                        val boost = when {
+                            isNewLine && isRahao -> 0.32f
+                            isNewLine -> 0.30f
+                            else -> 0.08f
+                        }
                         val finalScore = (rawScore + boost).coerceAtMost(0.99f)
                         localMatches.add(
                             VoiceMatchResult(
@@ -64,31 +85,43 @@ object VoiceShabadMatcher {
                     }
                 }
 
-                val bestLocal = localMatches.maxByOrNull { it.confidence }
-                if (bestLocal != null && bestLocal.confidence >= 0.65f) {
+                if (localMatches.isNotEmpty()) {
                     return localMatches.sortedByDescending { it.confidence }.take(topK)
                 }
             }
-            // Not found in ±10 pangtis -> fall through to Phase 1 using MORE words (up to 15 words)
+
+            // If 3-4 words haven't matched yet, keep waiting within the locked Shabad unless
+            // user or silence detector triggered Global Discovery (mainAnchorShabad == null)
+            return emptyList()
         }
 
-        // PHASE 1 (or Escalated Fallback): Listen to long phrase (up to 15 words) across full corpus
-        val longPhrase = allWords.takeLast(15).joinToString(" ")
-        val longSkeleton = toPhoneticSkeleton(longPhrase)
-        if (longSkeleton.length < 4) return emptyList()
+        // MODE B: New Shabad Discovery -> Listen longer (up to 15 words) across ALL Banis in verses.json
+        val discoveryWords = allWords.takeLast(15)
+        val discoverySkeleton = toPhoneticSkeleton(discoveryWords.joinToString(" "))
+        if (discoverySkeleton.length < 5) return emptyList()
 
-        val globalResults = ArrayList<VoiceMatchResult>()
+        val globalResults = ArrayList<VoiceMatchResult>(12)
 
-        for (pangti in corpus) {
-            val score = scorePangti(longSkeleton, pangti.gurmukhi, pangti.transliteration)
-            if (score >= 0.50f) {
-                globalResults.add(VoiceMatchResult(pangti = pangti, confidence = score, matchedFromPdf = false))
+        for (i in corpus.indices) {
+            val score = max(
+                slidingSimilarity(discoverySkeleton, gurmukhiSkeletonCache[i]),
+                if (romanSkeletonCache[i].isNotEmpty()) slidingSimilarity(discoverySkeleton, romanSkeletonCache[i]) else 0f
+            )
+            if (score >= 0.56f) {
+                globalResults.add(
+                    VoiceMatchResult(
+                        pangti = corpus[i],
+                        confidence = score,
+                        matchedFromPdf = false,
+                        isLocalWindowMatch = false
+                    )
+                )
             }
         }
 
         pdfLines.forEachIndexed { idx, pdfLine ->
-            val score = scorePangti(longSkeleton, pdfLine.text, pdfLine.pronunciation)
-            if (score >= 0.50f) {
+            val score = scorePangtiDirect(discoverySkeleton, pdfLine.text, pdfLine.pronunciation)
+            if (score >= 0.56f) {
                 val syntheticPangti = Pangti(
                     id = 800000L + idx,
                     shabadId = 800000 + idx,
@@ -100,14 +133,21 @@ object VoiceShabadMatcher {
                     englishTranslation = pdfLine.meaning,
                     meanings = mapOf("en" to pdfLine.meaning)
                 )
-                globalResults.add(VoiceMatchResult(pangti = syntheticPangti, confidence = score, matchedFromPdf = true))
+                globalResults.add(
+                    VoiceMatchResult(
+                        pangti = syntheticPangti,
+                        confidence = score,
+                        matchedFromPdf = true,
+                        isLocalWindowMatch = false
+                    )
+                )
             }
         }
 
         return globalResults.sortedByDescending { it.confidence }.take(topK)
     }
 
-    private fun scorePangti(spokenSkeleton: String, gurmukhi: String, transliteration: String): Float {
+    private fun scorePangtiDirect(spokenSkeleton: String, gurmukhi: String, transliteration: String): Float {
         val targetG = toPhoneticSkeleton(gurmukhi)
         val targetR = toPhoneticSkeleton(transliteration)
         return max(
@@ -117,7 +157,7 @@ object VoiceShabadMatcher {
     }
 
     fun toPhoneticSkeleton(input: String): String {
-        val sb = StringBuilder()
+        val sb = StringBuilder(input.length / 2)
         var prevChar = '\u0000'
         var prevTwo = ""
 

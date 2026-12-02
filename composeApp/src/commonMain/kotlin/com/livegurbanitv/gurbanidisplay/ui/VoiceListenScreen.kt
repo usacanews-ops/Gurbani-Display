@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.Shabad
+import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
@@ -37,30 +39,45 @@ fun VoiceListenScreen(
     val isListening by castBridge.isListening.collectAsState()
     val spokenText by castBridge.liveRecognizedSpeech.collectAsState()
     val statusMsg by castBridge.voiceStatusMessage.collectAsState()
+    val kirtanState by castBridge.kirtanState.collectAsState()
 
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
+    var isAnchorLocked by remember { mutableStateOf(false) }
+    var mainAnchorLineId by remember { mutableStateOf<Long?>(null) }
 
-    // Inform platform voice engine whether a Shabad is already locked (3-4 word ±10 mode vs long discovery mode)
-    LaunchedEffect(activeShabad) {
-        castBridge.setShabadLockedMode(activeShabad != null)
+    // Sync lock state when acoustic watchdog detects Shabad end (both vocals + music stopped)
+    LaunchedEffect(kirtanState) {
+        if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
+            isAnchorLocked = false
+            mainAnchorLineId = null
+        }
     }
 
-    val guesses = remember(spokenText, activeShabad, currentLineId) {
+    val effectiveShabad = if (isAnchorLocked) activeShabad else null
+    val effectiveAnchorId = if (isAnchorLocked) (mainAnchorLineId ?: currentLineId) else null
+
+    val guesses = remember(spokenText, effectiveShabad, effectiveAnchorId, currentLineId) {
         VoiceShabadMatcher.matchSpokenText(
             spokenText = spokenText,
             corpus = searchEngine.getAllPangtis(),
             pdfLines = pdfAiEngine.getAllIndexedLines(),
-            activeShabad = activeShabad,
-            currentLineId = currentLineId
+            mainAnchorShabad = effectiveShabad,
+            mainAnchorLineId = effectiveAnchorId,
+            activeDisplayedLineId = currentLineId
         )
     }
 
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
-        val threshold = if (activeShabad != null && top?.isLocalWindowMatch == true) 0.65f else 0.68f
+        val threshold = if (isAnchorLocked) 0.64f else 0.68f
         if (autoProjectEnabled && top != null && top.confidence >= threshold && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
+            if (!isAnchorLocked) {
+                isAnchorLocked = true
+                mainAnchorLineId = top.pangti.id
+                castBridge.notifyMainShabadLocked(true)
+            }
             onShabadGuessed(top.pangti, true)
         }
     }
@@ -72,38 +89,63 @@ fun VoiceListenScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = if (activeShabad == null)
-                "Listen: Finding Shabad (Long Mode)"
+            text = if (isAnchorLocked)
+                "Locked on Shabad • Fast 3–4 Word Tracking (±12 Pangtis)"
             else
-                "Listen: Tracking ±10 Pangtis (3–4 Word Mode)",
+                "Searching All Banis • Listening for New Shabad",
             style = MaterialTheme.typography.titleLarge,
             color = NavyDeep
         )
 
-        Button(
-            onClick = {
-                if (isListening) castBridge.stopVoiceListening()
-                else castBridge.startVoiceListening()
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(74.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                contentDescription = "Voice Search",
-                modifier = Modifier.size(34.dp)
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = if (isListening) "STOP LISTENING" else "TAP TO SPEAK / SING SHABAD",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Button(
+                onClick = {
+                    if (isListening) castBridge.stopVoiceListening()
+                    else castBridge.startVoiceListening()
+                },
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(74.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
+                )
+            ) {
+                Icon(
+                    imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
+                    contentDescription = "Voice Search",
+                    modifier = Modifier.size(32.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = if (isListening) "STOP" else "LISTEN TO KIRTAN",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            if (isAnchorLocked) {
+                OutlinedButton(
+                    onClick = {
+                        isAnchorLocked = false
+                        mainAnchorLineId = null
+                        lastAutoProjectedId = null
+                        castBridge.forceNewShabadSearch()
+                    },
+                    modifier = Modifier
+                        .weight(0.85f)
+                        .height(74.dp),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Default.RestartAlt, contentDescription = "New Shabad")
+                        Text("New Shabad", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
         Card(
@@ -120,10 +162,10 @@ fun VoiceListenScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = if (activeShabad == null)
-                            "Listens long until initial Shabad is found"
+                        text = if (isAnchorLocked)
+                            "Tracking ±12 pangtis around Main Shabad (3–4 words)"
                         else
-                            "Tracking 3–4 words across ±10 pangtis (expands if needed)",
+                            "Listening longer across all Banis to mark Main Shabad",
                         fontSize = 14.sp
                     )
                 }
@@ -151,7 +193,7 @@ fun VoiceListenScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Tap green button to start silent background listening..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Waiting for Raagi vocals..." else "\"$spokenText\"",
                     color = Color.White,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.Medium
@@ -160,7 +202,7 @@ fun VoiceListenScreen(
         }
 
         Text(
-            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Matched Pangtis (Tap to Display):",
+            text = if (guesses.isEmpty()) "Matched Shabads will appear below:" else "Matched Pangtis (Tap to Display & Lock):",
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -175,9 +217,14 @@ fun VoiceListenScreen(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onShabadGuessed(match.pangti, false) },
+                        .clickable {
+                            isAnchorLocked = true
+                            mainAnchorLineId = match.pangti.id
+                            castBridge.notifyMainShabadLocked(true)
+                            onShabadGuessed(match.pangti, false)
+                        },
                     shape = RoundedCornerShape(16.dp),
-                    border = if (pct >= 65) BorderStroke(2.dp, EmeraldLive) else null,
+                    border = if (pct >= 64) BorderStroke(2.dp, EmeraldLive) else null,
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -187,7 +234,7 @@ fun VoiceListenScreen(
                         ) {
                             Text(
                                 text = if (match.isLocalWindowMatch)
-                                    "±10 SHABAD WINDOW • Ang ${match.pangti.ang}"
+                                    "SAME SHABAD (±12) • Ang ${match.pangti.ang}"
                                 else
                                     "${match.pangti.source} • Ang ${match.pangti.ang}",
                                 fontSize = 14.sp,
@@ -198,7 +245,7 @@ fun VoiceListenScreen(
                                 text = "$pct% Match",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (pct >= 65) EmeraldLive else NavyDeep
+                                color = if (pct >= 64) EmeraldLive else NavyDeep
                             )
                         }
                         Spacer(Modifier.height(6.dp))

@@ -16,22 +16,37 @@ object VoiceShabadMatcher {
     private var cachedCorpusSize = -1
     private var gurmukhiSkeletonCache = emptyArray<String>()
     private var romanSkeletonCache = emptyArray<String>()
+    private var gurmukhiMultiLineCache = emptyArray<String>()
+    private var romanMultiLineCache = emptyArray<String>()
 
     private fun ensureCache(corpus: List<Pangti>) {
         if (cachedCorpusSize == corpus.size) return
         cachedCorpusSize = corpus.size
         gurmukhiSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].gurmukhi) }
         romanSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].transliteration) }
+
+        // Precompute 3-consecutive-pangti phonetic blocks so 6–15 and 20–25 spoken words
+        // spanning 2–3 pangtis match accurately across verses.json
+        gurmukhiMultiLineCache = Array(corpus.size) { i ->
+            val end = min(corpus.lastIndex, i + 2)
+            (i..end).joinToString("") { gurmukhiSkeletonCache[it] }
+        }
+        romanMultiLineCache = Array(corpus.size) { i ->
+            val end = min(corpus.lastIndex, i + 2)
+            (i..end).joinToString("") { romanSkeletonCache[it] }
+        }
     }
 
     /**
-     * Two-Stage Kirtan Matcher with 15–20 Word Unmatched Auto-Fallback:
-     * 1. When Shabad is locked (mainAnchorShabad != null):
-     *    - Checks initial 2–3 words against initial words of candidate pangtis in ±12 lines (>= 65%).
-     *    - If 15–20 words accumulate without matching any local line, automatically falls back
-     *      to global New Shabad discovery across all Banis.
-     * 2. New Shabad Discovery:
-     *    - Starts at 6–8 words (>= 65%), expands up to 20 words if needed.
+     * Two-Stage Kirtan Matcher (All stages use >= 65% fuzzy phonetic probability):
+     * 1. Locked Shabad (mainAnchorShabad != null):
+     *    - Checks initial 2–3 spoken words against the INITIAL words of candidate pangtis
+     *      within ±12 pangtis of the locked Shabad (>= 65% phonetic probability).
+     *    - If 20–25 words accumulate without matching any local line, falls back to global
+     *      New Shabad search across 2–3 consecutive pangtis.
+     * 2. New Shabad Discovery & Lock (mainAnchorShabad == null):
+     *    - Matches 6–15 words (or 20–25 words on fallback) against 2–3 consecutive pangtis
+     *      across all Banis (>= 65% phonetic probability).
      */
     fun matchSpokenText(
         spokenText: String,
@@ -50,13 +65,14 @@ object VoiceShabadMatcher {
         if (allWords.isEmpty()) return emptyList()
 
         // =========================================================================
-        // STAGE 2: SAME SHABAD LOCKED -> Initial 2–3 words must match >= 65%
+        // STAGE 2: SAME SHABAD LOCKED -> Initial 2–3 words against initial words
+        //          of ±12 pangtis around locked Shabad (>= 65% phonetic probability)
         // =========================================================================
         if (mainAnchorShabad != null && mainAnchorShabad.lines.isNotEmpty()) {
             if (allWords.size >= 2) {
-                val spokenInitialWords = allWords.takeLast(3)
+                val spokenInitialWords = allWords.takeLast(3) // 2 to 3 words
                 val spokenSkeleton = toPhoneticSkeleton(spokenInitialWords.joinToString(" "))
-                if (spokenSkeleton.length >= 3) {
+                if (spokenSkeleton.length >= 2) {
                     val wordCountToCompare = spokenInitialWords.size
                     val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
                     val windowStart = max(0, anchorIdx - 12)
@@ -101,62 +117,77 @@ object VoiceShabadMatcher {
                 }
             }
 
-            // If < 15 unmatched words so far, keep waiting for next line of locked Shabad;
-            // once >= 15 words fail to match anything, fall through to global New Shabad search!
-            if (allWords.size < 15) {
+            // Wait until 20–25 words fail to match anything before switching to a new Shabad
+            if (allWords.size < 20) {
                 return emptyList()
             }
         }
 
         // =========================================================================
-        // STAGE 1: NEW SHABAD DISCOVERY -> 6 to 8 words first (>= 65%),
-        //          expands up to 20 words if not found yet
+        // STAGE 1: NEW SHABAD DISCOVERY & LOCK -> 6–15 words (or 20–25 on fallback)
+        //          matched across 2–3 consecutive pangtis (>= 65% probability)
         // =========================================================================
         if (allWords.size < 6) return emptyList()
 
-        val fastDiscoveryWords = allWords.takeLast(8)
-        val fastDiscoverySkeleton = toPhoneticSkeleton(fastDiscoveryWords.joinToString(" "))
-        if (fastDiscoverySkeleton.length >= 9) {
-            val fastMatches = searchGlobalCorpus(fastDiscoverySkeleton, corpus, minScore = 0.65f, topK = topK)
-            if (fastMatches.isNotEmpty()) {
-                return fastMatches
-            }
-        }
+        val discoveryWords = if (allWords.size >= 20) allWords.takeLast(25) else allWords.takeLast(15)
+        val discoverySkeleton = toPhoneticSkeleton(discoveryWords.joinToString(" "))
+        if (discoverySkeleton.length < 8) return emptyList()
 
-        if (allWords.size > 8) {
-            val expandedWords = allWords.takeLast(20)
-            val expandedSkeleton = toPhoneticSkeleton(expandedWords.joinToString(" "))
-            if (expandedSkeleton.length >= 12) {
-                return searchGlobalCorpus(expandedSkeleton, corpus, minScore = 0.65f, topK = topK)
-            }
-        }
+        // Also keep the latest 4 words so we pinpoint the exact current pangti inside the 2–3 pangti block
+        val latestTailSkeleton = toPhoneticSkeleton(discoveryWords.takeLast(4).joinToString(" "))
 
-        return emptyList()
+        return searchMultiPangtiBlocks(
+            querySkeleton = discoverySkeleton,
+            latestTailSkeleton = latestTailSkeleton,
+            corpus = corpus,
+            minScore = 0.65f,
+            topK = topK
+        )
     }
 
-    private fun searchGlobalCorpus(
+    private fun searchMultiPangtiBlocks(
         querySkeleton: String,
+        latestTailSkeleton: String,
         corpus: List<Pangti>,
         minScore: Float,
         topK: Int
     ): List<VoiceMatchResult> {
-        val globalResults = ArrayList<VoiceMatchResult>(12)
+        val blockMatches = ArrayList<VoiceMatchResult>(12)
+
         for (i in corpus.indices) {
-            val score = max(
-                slidingSimilarity(querySkeleton, gurmukhiSkeletonCache[i]),
-                if (romanSkeletonCache[i].isNotEmpty()) slidingSimilarity(querySkeleton, romanSkeletonCache[i]) else 0f
+            val blockScore = max(
+                slidingSimilarity(querySkeleton, gurmukhiMultiLineCache[i]),
+                if (romanMultiLineCache[i].isNotEmpty()) slidingSimilarity(querySkeleton, romanMultiLineCache[i]) else 0f
             )
-            if (score >= minScore) {
-                globalResults.add(
+            if (blockScore >= minScore) {
+                // Pick the specific pangti inside [i .. i+2] that best matches the latest sung words
+                val end = min(corpus.lastIndex, i + 2)
+                var bestLineIdx = i
+                var bestTailScore = -1f
+                for (j in i..end) {
+                    val tailScore = max(
+                        slidingSimilarity(latestTailSkeleton, gurmukhiSkeletonCache[j]),
+                        if (romanSkeletonCache[j].isNotEmpty()) slidingSimilarity(latestTailSkeleton, romanSkeletonCache[j]) else 0f
+                    )
+                    if (tailScore > bestTailScore) {
+                        bestTailScore = tailScore
+                        bestLineIdx = j
+                    }
+                }
+                blockMatches.add(
                     VoiceMatchResult(
-                        pangti = corpus[i],
-                        confidence = score,
+                        pangti = corpus[bestLineIdx],
+                        confidence = blockScore,
                         isLocalWindowMatch = false
                     )
                 )
             }
         }
-        return globalResults.sortedByDescending { it.confidence }.take(topK)
+
+        return blockMatches
+            .distinctBy { it.pangti.id }
+            .sortedByDescending { it.confidence }
+            .take(topK)
     }
 
     private fun scorePangtiInitials(

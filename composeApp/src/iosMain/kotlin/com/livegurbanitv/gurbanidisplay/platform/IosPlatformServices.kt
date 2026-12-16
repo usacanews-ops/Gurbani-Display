@@ -1,6 +1,7 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
+import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,7 +14,7 @@ object IosPlatformServices : PlatformCastBridge {
     private val _isServerRunning = MutableStateFlow(false)
     override val isServerRunning: StateFlow<Boolean> = _isServerRunning
 
-    private val _serverUrl = MutableStateFlow("http://iphone-local.local:8080")
+    private val _serverUrl = MutableStateFlow("http://iphone-local.local:51430")
     override val serverUrl: StateFlow<String> = _serverUrl
 
     private val _connectedScreensCount = MutableStateFlow(0)
@@ -27,6 +28,24 @@ object IosPlatformServices : PlatformCastBridge {
 
     private val _voiceStatusMessage = MutableStateFlow("Ready • Tap green button for Voice Search")
     override val voiceStatusMessage: StateFlow<String> = _voiceStatusMessage
+
+    private val _kirtanState = MutableStateFlow(KirtanTrackingState.IDLE)
+    override val kirtanState: StateFlow<KirtanTrackingState> = _kirtanState
+
+    private val _isStreamListening = MutableStateFlow(false)
+    override val isStreamListening: StateFlow<Boolean> = _isStreamListening
+
+    private val _streamStatusMessage = MutableStateFlow("Enter Kirtan stream URL & tap Listen to URL")
+    override val streamStatusMessage: StateFlow<String> = _streamStatusMessage
+
+    private val _isStreamAudioMuted = MutableStateFlow(false)
+    override val isStreamAudioMuted: StateFlow<Boolean> = _isStreamAudioMuted
+
+    private val _isOfflineVoiceModelReady = MutableStateFlow(true)
+    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
+
+    private val _voiceModelDownloadProgress = MutableStateFlow(1f)
+    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
 
     override fun startLocalDisplayServer(port: Int) {
         _isServerRunning.value = true
@@ -44,9 +63,6 @@ object IosPlatformServices : PlatformCastBridge {
         if (url != null) {
             UIApplication.sharedApplication.openURL(url)
         }
-    }
-
-    override fun pickAndExtractPdfPages(onExtracted: (title: String, pages: List<String>) -> Unit) {
     }
 
     override fun startVoiceListening() {

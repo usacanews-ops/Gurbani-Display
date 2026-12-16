@@ -137,7 +137,6 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var keepListeningLoop = false
 
     private var isShabadLocked = false
-    private var unmatchedWordsWhileLocked = 0
     private var lastVocalActivityMs = 0L
     private var lastMusicActivityMs = 0L
     private var lineBufferClearedForInterlude = false
@@ -634,13 +633,12 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     override fun notifyMainShabadLocked(isLocked: Boolean) {
         isShabadLocked = isLocked
-        unmatchedWordsWhileLocked = 0
         if (isLocked) {
             wordsBuffer.clear()
             _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
-            _voiceStatusMessage.value = "Shabad Locked • Matching initial 2–3 words (≥65%)"
+            _voiceStatusMessage.value = "Shabad Locked • Tracking 2–3 initial words (±12 ≥65%)"
             if (_isStreamPlaying.value) {
-                _streamStatusMessage.value = "Direct Stream • Shabad Locked (2–3 words ≥65%)"
+                _streamStatusMessage.value = "Direct Stream • Shabad Locked (2–3 initial words ≥65%)"
             }
         } else {
             _kirtanState.value = if (_isListening.value) KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
@@ -648,19 +646,17 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     override fun notifyPangtiMatched() {
-        unmatchedWordsWhileLocked = 0
         wordsBuffer.clear()
     }
 
     override fun forceNewShabadSearch() {
         isShabadLocked = false
-        unmatchedWordsWhileLocked = 0
         wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-        _voiceStatusMessage.value = "New Shabad Mode • Listening for 6–10 words (≥65%)..."
+        _voiceStatusMessage.value = "New Shabad Mode • Listening for 6–12 words (≥65%)..."
         if (_isStreamPlaying.value) {
-            _streamStatusMessage.value = "Direct Stream • Searching all Banis (6–10 words)..."
+            _streamStatusMessage.value = "Direct Stream • Searching all Banis (6–12 words)..."
         }
     }
 
@@ -686,7 +682,6 @@ object AndroidPlatformServices : PlatformCastBridge {
         useDirectStreamPcmPipe = directPcm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         keepListeningLoop = true
         _isListening.value = true
-        unmatchedWordsWhileLocked = 0
         wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
         lastVocalActivityMs = System.currentTimeMillis()
@@ -708,11 +703,11 @@ object AndroidPlatformServices : PlatformCastBridge {
                             val modeTag = if (useDirectStreamPcmPipe) "Direct Stream (No Mic)" else "Playing Stream"
                             val msg = when (_kirtanState.value) {
                                 KirtanTrackingState.LOCKED_SHABAD_FAST_3_4 ->
-                                    "Shabad Locked • Tracking initial 2–3 words (≥65%)..."
+                                    "Shabad Locked • Tracking 2–3 initial words (±12 ≥65%)..."
                                 KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE ->
                                     "Music playing • Ready for initial 2–3 words of next line..."
                                 else ->
-                                    "Listening for 6–10 words (≥65% across 2–3 pangtis)..."
+                                    "Listening for 6–12 words (≥65% across 2–3 pangtis)..."
                             }
                             _voiceStatusMessage.value = msg
                             if (fromStream || _isStreamPlaying.value) {
@@ -748,23 +743,15 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (!best.isNullOrBlank()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = 12
-                                val combinedWords = (wordsBuffer.toList() + best)
+                                // Strictly keep 3 words when locked so initial 2–3 words of new lines match instantaneously
+                                val maxKeep = if (isShabadLocked) 3 else 12
+                                val combined = (wordsBuffer.toList() + best)
                                     .joinToString(" ")
                                     .split(Regex("\\s+"))
                                     .filter { it.isNotBlank() }
                                     .takeLast(maxKeep)
-
-                                if (isShabadLocked && combinedWords.size >= 10) {
-                                    isShabadLocked = false
-                                    unmatchedWordsWhileLocked = 0
-                                    _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-                                    _voiceStatusMessage.value = "10+ words unmatched • Searching all Banis for new Shabad..."
-                                    if (_isStreamPlaying.value) {
-                                        _streamStatusMessage.value = "Direct Stream • 10+ words unmatched, searching new Shabad..."
-                                    }
-                                }
-                                _liveRecognizedSpeech.value = combinedWords.joinToString(" ")
+                                    .joinToString(" ")
+                                _liveRecognizedSpeech.value = combined
                             }
                         }
 
@@ -779,24 +766,10 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (best.isNotEmpty()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = 12
-                                val newWords = best.split(Regex("\\s+")).filter { it.isNotBlank() }
-                                newWords.forEach { w ->
+                                val maxKeep = if (isShabadLocked) 3 else 12
+                                best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
                                     wordsBuffer.addLast(w)
                                     while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
-                                }
-
-                                if (isShabadLocked) {
-                                    unmatchedWordsWhileLocked += newWords.size
-                                    if (unmatchedWordsWhileLocked >= 10 || wordsBuffer.size >= 10) {
-                                        isShabadLocked = false
-                                        unmatchedWordsWhileLocked = 0
-                                        _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-                                        _voiceStatusMessage.value = "10–12 words unmatched • Searching all Banis for new Shabad..."
-                                        if (_isStreamPlaying.value) {
-                                            _streamStatusMessage.value = "Direct Stream • 10–12 words unmatched, searching new Shabad..."
-                                        }
-                                    }
                                 }
                                 _liveRecognizedSpeech.value = wordsBuffer.joinToString(" ")
                             }
@@ -844,15 +817,14 @@ object AndroidPlatformServices : PlatformCastBridge {
                 if (isShabadLocked) {
                     if (vocalGapMs >= 8000L && musicGapMs >= 8000L) {
                         isShabadLocked = false
-                        unmatchedWordsWhileLocked = 0
                         wordsBuffer.clear()
                         _liveRecognizedSpeech.value = ""
                         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-                        _voiceStatusMessage.value = "Shabad ended • Listening for 6–10 words of next Shabad..."
+                        _voiceStatusMessage.value = "Shabad ended • Listening for 6–12 words of next Shabad..."
                         if (_isStreamPlaying.value) {
                             _streamStatusMessage.value = "Direct Stream • Searching for next Shabad..."
                         }
-                    } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude && unmatchedWordsWhileLocked < 8) {
+                    } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
                         lineBufferClearedForInterlude = true
                         wordsBuffer.clear()
                         _kirtanState.value = KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE

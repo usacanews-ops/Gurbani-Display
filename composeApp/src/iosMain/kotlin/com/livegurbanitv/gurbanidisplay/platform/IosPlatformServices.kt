@@ -32,20 +32,14 @@ object IosPlatformServices : PlatformCastBridge {
     private val _kirtanState = MutableStateFlow(KirtanTrackingState.IDLE)
     override val kirtanState: StateFlow<KirtanTrackingState> = _kirtanState
 
-    private val _isStreamListening = MutableStateFlow(false)
-    override val isStreamListening: StateFlow<Boolean> = _isStreamListening
+    private val _isStreamPlaying = MutableStateFlow(false)
+    override val isStreamPlaying: StateFlow<Boolean> = _isStreamPlaying
 
-    private val _streamStatusMessage = MutableStateFlow("Enter Kirtan stream URL & tap Listen to URL")
+    private val _streamStatusMessage = MutableStateFlow("Enter Kirtan audio stream URL & tap Play & Listen")
     override val streamStatusMessage: StateFlow<String> = _streamStatusMessage
 
     private val _isStreamAudioMuted = MutableStateFlow(false)
     override val isStreamAudioMuted: StateFlow<Boolean> = _isStreamAudioMuted
-
-    private val _isOfflineVoiceModelReady = MutableStateFlow(true)
-    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
-
-    private val _voiceModelDownloadProgress = MutableStateFlow(1f)
-    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
 
     override fun startLocalDisplayServer(port: Int) {
         _isServerRunning.value = true

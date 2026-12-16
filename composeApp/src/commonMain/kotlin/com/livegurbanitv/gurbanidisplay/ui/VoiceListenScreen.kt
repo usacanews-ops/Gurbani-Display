@@ -30,7 +30,7 @@ private data class StreamPreset(val name: String, val url: String)
 
 private val KIRTAN_STREAM_PRESETS = listOf(
     StreamPreset("Sri Harmandir Sahib Live", "https://live.sgpc.net:8443/;nocache=1"),
-    StreamPreset("SGPC Live Stream 2", "http://live.sgpc.net:8090/;"),
+    StreamPreset("SGPC Live Stream 2", "http://live.sgpc.net:4835/;"),
     StreamPreset("Gurbani Kirtan 24x7", "https://stream.zeno.fm/0r0xa792kwzuv")
 )
 

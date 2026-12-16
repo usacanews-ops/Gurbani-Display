@@ -67,8 +67,8 @@ object VoiceShabadMatcher {
     }
 
     private fun ensureLockedShabadCache(shabad: Shabad) {
-        if (cachedLockedShabadId == shabad.id && cachedLockedLineCount == shabad.lines.size) return
-        cachedLockedShabadId = shabad.id
+        if (cachedLockedShabadId == shabad.shabadId && cachedLockedLineCount == shabad.lines.size) return
+        cachedLockedShabadId = shabad.shabadId
         cachedLockedLineCount = shabad.lines.size
         val m = shabad.lines.size
 

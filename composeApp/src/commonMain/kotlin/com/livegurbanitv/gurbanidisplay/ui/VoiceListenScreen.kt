@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,6 +26,14 @@ import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 
+private data class StreamPreset(val name: String, val url: String)
+
+private val KIRTAN_STREAM_PRESETS = listOf(
+    StreamPreset("Sri Harmandir Sahib Live", "https://live.sgpc.net:8443/;nocache=1"),
+    StreamPreset("SGPC Live Stream 2", "http://live.sgpc.net:8090/;"),
+    StreamPreset("Gurbani Kirtan 24x7", "https://stream.zeno.fm/0r0xa792kwzuv")
+)
+
 @Composable
 fun VoiceListenScreen(
     searchEngine: GurbaniSearchEngine,
@@ -34,19 +43,17 @@ fun VoiceListenScreen(
     onShabadGuessed: (Pangti, autoProject: Boolean) -> Unit
 ) {
     val isMicListening by castBridge.isListening.collectAsState()
-    val isStreamListening by castBridge.isStreamListening.collectAsState()
+    val isStreamPlaying by castBridge.isStreamPlaying.collectAsState()
     val spokenText by castBridge.liveRecognizedSpeech.collectAsState()
     val micStatusMsg by castBridge.voiceStatusMessage.collectAsState()
     val streamStatusMsg by castBridge.streamStatusMessage.collectAsState()
     val isStreamMuted by castBridge.isStreamAudioMuted.collectAsState()
-    val isModelReady by castBridge.isOfflineVoiceModelReady.collectAsState()
-    val downloadProgress by castBridge.voiceModelDownloadProgress.collectAsState()
     val kirtanState by castBridge.kirtanState.collectAsState()
 
     var inputMode by remember { mutableStateOf(0) } // 0 = Stage Mic, 1 = Internet Stream URL
     var streamUrl by remember {
         mutableStateOf(
-            castBridge.loadLastStreamUrl().ifBlank { "https://live.sgpc.net:8443/;nocache=1" }
+            castBridge.loadLastStreamUrl().ifBlank { KIRTAN_STREAM_PRESETS.first().url }
         )
     }
 
@@ -104,7 +111,7 @@ fun VoiceListenScreen(
             SegmentedButton(
                 selected = inputMode == 0,
                 onClick = {
-                    if (isStreamListening) castBridge.stopStreamUrlListening()
+                    if (isStreamPlaying) castBridge.stopStreamUrlPlayAndListen()
                     inputMode = 0
                 },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
@@ -121,7 +128,7 @@ fun VoiceListenScreen(
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                 icon = { Icon(Icons.Default.Radio, contentDescription = null) }
             ) {
-                Text("Internet Stream URL", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("Audio Stream URL", fontSize = 15.sp, fontWeight = FontWeight.Bold)
             }
         }
 
@@ -178,36 +185,21 @@ fun VoiceListenScreen(
                 }
             }
         } else {
-            // MODE 1: INTERNET AUDIO STREAM URL (Gurbani-Only Filter)
-            if (!isModelReady) {
-                Card(
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3CD))
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "One-Time Setup: Download Stream Decoder Engine (42 MB)",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = NavyDeep
-                        )
-                        if (downloadProgress > 0f && downloadProgress < 1f) {
-                            LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
-                        }
-                        Button(
-                            onClick = { castBridge.downloadOfflineVoiceModel() },
-                            enabled = downloadProgress == 0f,
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (downloadProgress > 0f) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Download Stream Decoder Now",
-                                fontSize = 15.sp
-                            )
-                        }
-                    }
+            // MODE 1: INTERNET AUDIO STREAM URL (Plays Audio + Listens via Punjabi pa-IN Recognizer)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(KIRTAN_STREAM_PRESETS) { preset ->
+                    val selected = streamUrl.trim() == preset.url
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            streamUrl = preset.url
+                            castBridge.saveLastStreamUrl(preset.url)
+                        },
+                        label = { Text(preset.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+                    )
                 }
             }
 
@@ -218,7 +210,7 @@ fun VoiceListenScreen(
                     castBridge.saveLastStreamUrl(it)
                 },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Live Kirtan Audio Stream URL (MP3 / AAC / HTTP)") },
+                label = { Text("Live Kirtan Audio Stream URL (MP3 / AAC / M3U8)") },
                 placeholder = { Text("https://live.sgpc.net:8443/;nocache=1") },
                 trailingIcon = {
                     if (streamUrl.isNotEmpty()) {
@@ -237,30 +229,30 @@ fun VoiceListenScreen(
             ) {
                 Button(
                     onClick = {
-                        if (isStreamListening) {
-                            castBridge.stopStreamUrlListening()
+                        if (isStreamPlaying) {
+                            castBridge.stopStreamUrlPlayAndListen()
                         } else if (streamUrl.isNotBlank()) {
                             castBridge.saveLastStreamUrl(streamUrl.trim())
-                            castBridge.startStreamUrlListening(streamUrl.trim())
+                            castBridge.startStreamUrlPlayAndListen(streamUrl.trim())
                         }
                     },
                     modifier = Modifier
                         .weight(1.4f)
-                        .height(62.dp),
+                        .height(64.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isStreamListening) Color(0xFFDC2626) else EmeraldLive
+                        containerColor = if (isStreamPlaying) Color(0xFFDC2626) else EmeraldLive
                     )
                 ) {
                     Icon(
-                        imageVector = if (isStreamListening) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        imageVector = if (isStreamPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
                         contentDescription = "Stream",
                         modifier = Modifier.size(28.dp)
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isStreamListening) "STOP STREAM" else "LISTEN TO URL",
-                        fontSize = 17.sp,
+                        text = if (isStreamPlaying) "STOP STREAM" else "PLAY & LISTEN URL",
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -269,15 +261,15 @@ fun VoiceListenScreen(
                     onClick = { castBridge.toggleStreamAudioMute() },
                     modifier = Modifier
                         .weight(0.75f)
-                        .height(62.dp),
+                        .height(64.dp),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
                             imageVector = if (isStreamMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                            contentDescription = "Mute"
+                            contentDescription = "Speaker"
                         )
-                        Text(if (isStreamMuted) "Muted" else "Sound On", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(if (isStreamMuted) "Low Vol" else "Speaker On", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -291,12 +283,12 @@ fun VoiceListenScreen(
                         },
                         modifier = Modifier
                             .weight(0.75f)
-                            .height(62.dp),
+                            .height(64.dp),
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(Icons.Default.RestartAlt, contentDescription = "Reset")
-                            Text("Reset", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("New Shabad", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -315,9 +307,9 @@ fun VoiceListenScreen(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Show Gurbani Only on Big TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
+                    Text("Auto-Show Gurbani on Screen & TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = "Ignores Katha/talk • Projects only verified Shabads (≥65%)",
+                        text = "Filters out Katha/talk • Shows only verified Gurbani (≥65%)",
                         fontSize = 13.sp
                     )
                 }

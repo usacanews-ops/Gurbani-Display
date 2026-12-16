@@ -6,17 +6,24 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.MediaPlayer
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import androidx.annotation.OptIn
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
@@ -104,7 +111,7 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private var speechRecognizer: SpeechRecognizer? = null
-    private var mediaPlayer: MediaPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
     private var streamRelaySocket: ServerSocket? = null
     private var streamRelayJob: Job? = null
     private val streamLogs = ArrayDeque<String>()
@@ -155,14 +162,16 @@ object AndroidPlatformServices : PlatformCastBridge {
         val newMuted = !_isStreamAudioMuted.value
         _isStreamAudioMuted.value = newMuted
         val vol = if (newMuted) 0.28f else 1.0f
-        try {
-            mediaPlayer?.setVolume(vol, vol)
-        } catch (_: Exception) { }
+        activityRef?.get()?.runOnUiThread {
+            try {
+                exoPlayer?.volume = vol
+            } catch (_: Exception) { }
+        }
     }
 
     @Synchronized
     private fun appendStreamLog(step: String) {
-        if (streamLogs.lastOrNull() == step) return
+        if (streamLogs.lastOrNull() == "• $step") return
         streamLogs.addLast("• $step")
         while (streamLogs.size > 4) streamLogs.removeFirst()
         _streamStatusMessage.value = streamLogs.joinToString("\n")
@@ -174,10 +183,11 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     /**
-     * Starts a dedicated raw HTTP/1.0 local relay on 127.0.0.1 (zero chunked encoding),
-     * connects to the Shoutcast/Icecast URL, streams raw MP3/AAC bytes to Android MediaPlayer,
-     * and logs every single step live inside the status box.
+     * Streams Shoutcast/Icecast/MP3/AAC audio through our raw HTTP/1.0 local relay
+     * directly into ExoPlayer with a 1-second playback buffer so even 24–28 kbps
+     * streams start playing immediately while pa-IN SpeechRecognizer listens.
      */
+    @OptIn(UnstableApi::class)
     override fun startStreamUrlPlayAndListen(streamUrl: String) {
         val act = activityRef?.get() ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -198,7 +208,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         stopStreamUrlPlayAndListen()
         clearStreamLogs()
         activeUpstreamStreamUrl = cleanedUrl
-        appendStreamLog("1. Preparing local HTTP/1.0 relay...")
+        appendStreamLog("1. Starting local HTTP/1.0 relay...")
 
         streamRelayJob = serverScope.launch(Dispatchers.IO) {
             try {
@@ -207,7 +217,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                 val relayPort = relayServer.localPort
                 appendStreamLog("2. Relay ready on 127.0.0.1:$relayPort")
 
-                // Accept MediaPlayer connections in background so probe + playback never block each other
                 launch(Dispatchers.IO) {
                     while (isActive && activeUpstreamStreamUrl.isNotEmpty() && !relayServer.isClosed) {
                         val client = try {
@@ -221,51 +230,70 @@ object AndroidPlatformServices : PlatformCastBridge {
                     }
                 }
 
-                val localStreamUrl = "http://127.0.0.1:$relayPort/live.mp3"
-                appendStreamLog("3. Starting MediaPlayer...")
+                // No file extension so ExoPlayer auto-sniffs MP3 / AAC / AAC+ / OGG bytes cleanly
+                val localStreamUrl = "http://127.0.0.1:$relayPort/stream"
+                appendStreamLog("3. Starting ExoPlayer (1s buffer)...")
 
                 withContext(Dispatchers.Main) {
                     try {
-                        val mp = MediaPlayer().apply {
-                            setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                    .build()
+                        val loadControl = DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(
+                                2000, // minBufferMs
+                                10000, // maxBufferMs
+                                1000, // bufferForPlaybackMs (starts in ~1s even at 28 kbps)
+                                1500 // bufferForPlaybackAfterRebufferMs
                             )
-                            setDataSource(localStreamUrl)
-                            setOnInfoListener { _, what, _ ->
-                                when (what) {
-                                    MediaPlayer.MEDIA_INFO_BUFFERING_START -> appendStreamLog("Player buffering...")
-                                    MediaPlayer.MEDIA_INFO_BUFFERING_END -> appendStreamLog("Buffering complete")
+                            .build()
+
+                        val player = ExoPlayer.Builder(act)
+                            .setLoadControl(loadControl)
+                            .setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(C.USAGE_MEDIA)
+                                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                                    .build(),
+                                false // Do not fight SpeechRecognizer for audio focus
+                            )
+                            .build()
+
+                        player.addListener(object : Player.Listener {
+                            override fun onPlaybackStateChanged(playbackState: Int) {
+                                when (playbackState) {
+                                    Player.STATE_BUFFERING -> {
+                                        if (!_isStreamPlaying.value) {
+                                            appendStreamLog("ExoPlayer buffering audio...")
+                                        }
+                                    }
+                                    Player.STATE_READY -> {
+                                        if (!_isStreamPlaying.value) {
+                                            _isStreamPlaying.value = true
+                                            appendStreamLog("5. Playing live! Listening (pa-IN)...")
+                                            startVoiceListeningInternal(fromStream = true)
+                                        }
+                                    }
+                                    Player.STATE_ENDED -> {
+                                        _isStreamPlaying.value = false
+                                        appendStreamLog("Stream ended")
+                                        stopVoiceListening()
+                                    }
                                 }
-                                false
                             }
-                            setOnPreparedListener { player ->
-                                val vol = if (_isStreamAudioMuted.value) 0.28f else 1.0f
-                                player.setVolume(vol, vol)
-                                player.start()
-                                _isStreamPlaying.value = true
-                                appendStreamLog("5. Playing live! Listening (pa-IN)...")
-                                startVoiceListeningInternal(fromStream = true)
-                            }
-                            setOnErrorListener { _, what, extra ->
+
+                            override fun onPlayerError(error: PlaybackException) {
                                 _isStreamPlaying.value = false
-                                appendStreamLog("Player error ($what/$extra)")
-                                stopVoiceListening()
-                                true
-                            }
-                            setOnCompletionListener {
-                                _isStreamPlaying.value = false
-                                appendStreamLog("Stream ended")
+                                appendStreamLog("ExoPlayer error: ${error.errorCodeName}")
                                 stopVoiceListening()
                             }
-                            prepareAsync()
-                        }
-                        mediaPlayer = mp
+                        })
+
+                        player.volume = if (_isStreamAudioMuted.value) 0.28f else 1.0f
+                        player.setMediaItem(MediaItem.fromUri(localStreamUrl))
+                        player.prepare()
+                        player.playWhenReady = true
+                        exoPlayer = player
                     } catch (e: Exception) {
                         _isStreamPlaying.value = false
-                        appendStreamLog("Player init failed: ${e.message}")
+                        appendStreamLog("ExoPlayer init failed: ${e.message}")
                     }
                 }
             } catch (e: Exception) {
@@ -304,7 +332,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             upstreamSocket = sock
             upstreamIn = input
 
-            // Pure HTTP/1.0 response — NO Transfer-Encoding: chunked so MediaPlayer starts immediately
             val headers = "HTTP/1.0 200 OK\r\n" +
                 "Content-Type: $mimeType\r\n" +
                 "Accept-Ranges: none\r\n" +
@@ -334,11 +361,10 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
         } catch (e: Exception) {
             val msg = e.message.orEmpty()
-            // Ignore harmless local disconnect when MediaPlayer closes its initial probe socket
-            val isLocalProbeClose = msg.contains("Broken pipe", ignoreCase = true) ||
+            val isLocalClose = msg.contains("Broken pipe", ignoreCase = true) ||
                 msg.contains("Connection reset by peer", ignoreCase = true) ||
                 msg.contains("Socket closed", ignoreCase = true)
-            if (!isLocalProbeClose && activeUpstreamStreamUrl.isNotEmpty()) {
+            if (!isLocalClose && activeUpstreamStreamUrl.isNotEmpty()) {
                 appendStreamLog("Upstream error: $msg")
             }
         } finally {
@@ -355,21 +381,22 @@ object AndroidPlatformServices : PlatformCastBridge {
         streamRelayJob = null
         try { streamRelaySocket?.close() } catch (_: Exception) { }
         streamRelaySocket = null
-        try {
-            mediaPlayer?.stop()
-            mediaPlayer?.reset()
-            mediaPlayer?.release()
-        } catch (_: Exception) { }
-        mediaPlayer = null
+
+        val playerToRelease = exoPlayer
+        exoPlayer = null
+        if (playerToRelease != null) {
+            activityRef?.get()?.runOnUiThread {
+                try {
+                    playerToRelease.stop()
+                    playerToRelease.release()
+                } catch (_: Exception) { }
+            }
+        }
+
         _streamStatusMessage.value = "Stream stopped"
         stopVoiceListening()
     }
 
-    /**
-     * Raw TCP / TLS Socket Shoutcast & Icecast client (VLC-style).
-     * Accepts "ICY 200 OK" headers, uses SNI for HTTPS, follows redirects,
-     * and auto-unwraps .pls / .m3u playlists.
-     */
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private fun openShoutcastRawStream(rawUrl: String): Triple<Closeable, InputStream, String> {
         var currentUrl = rawUrl.trim().replace(" ", "%20")
@@ -415,7 +442,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
 
             val out: OutputStream = socket.getOutputStream()
-            // HTTP/1.0 ensures Shoutcast never uses chunked encoding
             val req = "GET $pathWithQuery HTTP/1.0\r\n" +
                 "Host: $host:$port\r\n" +
                 "User-Agent: VLC/3.0.18 LibVLC/3.0.18\r\n" +
@@ -434,7 +460,9 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
 
             val statusLine = headerLines.firstOrNull().orEmpty()
-            appendStreamLog("Server: ${statusLine.ifBlank { "No status line" }}")
+            val ctLine = headerLines.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
+                ?.substringAfter(":")?.trim().orEmpty()
+            appendStreamLog("Server: ${statusLine.ifBlank { "OK" }} (${ctLine.ifBlank { "audio" }})")
 
             if (statusLine.contains(" 301 ") || statusLine.contains(" 302 ") || statusLine.contains(" 307 ") || statusLine.contains(" 308 ")) {
                 val locLine = headerLines.firstOrNull { it.startsWith("Location:", ignoreCase = true) }
@@ -450,9 +478,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                 socket.close()
                 throw IllegalStateException("Server returned: $statusLine")
             }
-
-            val ctLine = headerLines.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
-                ?.substringAfter(":")?.trim().orEmpty()
 
             if (ctLine.contains("scpls", ignoreCase = true) ||
                 ctLine.contains("mpegurl", ignoreCase = true) ||
@@ -472,7 +497,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                     ?.ifBlank { null }
                     ?: playlistText.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http", ignoreCase = true) }
                     ?: throw IllegalStateException("No stream URL found inside playlist")
-                appendStreamLog("Playlist resolved -> $extractedUrl")
+                appendStreamLog("Playlist -> $extractedUrl")
                 currentUrl = extractedUrl.trim().replace(" ", "%20")
                 redirects++
                 continue
@@ -481,6 +506,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             val mimeType = when {
                 ctLine.contains("aac", ignoreCase = true) -> "audio/aac"
                 ctLine.contains("ogg", ignoreCase = true) -> "audio/ogg"
+                ctLine.isNotBlank() -> ctLine.substringBefore(";").trim()
                 else -> "audio/mpeg"
             }
 

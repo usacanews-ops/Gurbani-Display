@@ -29,9 +29,9 @@ import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 private data class StreamPreset(val name: String, val url: String)
 
 private val KIRTAN_STREAM_PRESETS = listOf(
-    StreamPreset("Sri Harmandir Sahib Live", "https://live.sgpc.net:8443/;nocache=1"),
-    StreamPreset("SGPC Live Stream 2", "http://live.sgpc.net:4835/;"),
-    StreamPreset("Gurbani Kirtan 24x7", "https://stream.zeno.fm/0r0xa792kwzuv")
+    StreamPreset("Sri Harmandir Sahib (28 kbps)", "http://live.sgpc.net:4835/;"),
+    StreamPreset("Sri Harmandir Sahib (HTTPS 8442)", "https://live.sgpc.net:8442/;nocache=1"),
+    StreamPreset("Gurbani Kirtan 24x7 (Zeno)", "https://stream.zeno.fm/0r0xa792kwzuv")
 )
 
 @Composable
@@ -66,6 +66,7 @@ fun VoiceListenScreen(
         spokenText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
     }
 
+    // Automatically unlock when 15–20 words fail to match anything or Shabad ends
     LaunchedEffect(kirtanState) {
         if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
             isAnchorLocked = false
@@ -76,7 +77,6 @@ fun VoiceListenScreen(
     val effectiveShabad = if (isAnchorLocked) activeShabad else null
     val effectiveAnchorId = if (isAnchorLocked) (mainAnchorLineId ?: currentLineId) else null
 
-    // Strict Gurbani-only filter: only lines matching verses.json >= 65% pass through
     val guesses = remember(spokenText, effectiveShabad, effectiveAnchorId, currentLineId) {
         VoiceShabadMatcher.matchSpokenText(
             spokenText = spokenText,
@@ -91,7 +91,8 @@ fun VoiceListenScreen(
         val top = guesses.firstOrNull()
         if (autoProjectEnabled && top != null && top.confidence >= 0.65f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
-            if (!isAnchorLocked) {
+            castBridge.notifyPangtiMatched()
+            if (!isAnchorLocked || !top.isLocalWindowMatch) {
                 isAnchorLocked = true
                 mainAnchorLineId = top.pangti.id
                 castBridge.notifyMainShabadLocked(true)
@@ -106,7 +107,6 @@ fun VoiceListenScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Mode Switcher: Stage Microphone vs Internet Audio Stream URL
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             SegmentedButton(
                 selected = inputMode == 0,
@@ -133,7 +133,6 @@ fun VoiceListenScreen(
         }
 
         if (inputMode == 0) {
-            // MODE 0: STAGE MICROPHONE
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -185,7 +184,6 @@ fun VoiceListenScreen(
                 }
             }
         } else {
-            // MODE 1: INTERNET AUDIO STREAM URL (Plays Audio + Listens via Punjabi pa-IN Recognizer)
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -211,7 +209,7 @@ fun VoiceListenScreen(
                 },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("Live Kirtan Audio Stream URL (MP3 / AAC / M3U8)") },
-                placeholder = { Text("https://live.sgpc.net:8443/;nocache=1") },
+                placeholder = { Text("http://live.sgpc.net:4835/;") },
                 trailingIcon = {
                     if (streamUrl.isNotEmpty()) {
                         IconButton(onClick = { streamUrl = "" }) {
@@ -269,7 +267,7 @@ fun VoiceListenScreen(
                             imageVector = if (isStreamMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             contentDescription = "Speaker"
                         )
-                        Text(if (isStreamMuted) "Low Vol" else "Speaker On", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(if (isStreamMuted) "Muted" else "Speaker On", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -309,7 +307,7 @@ fun VoiceListenScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show Gurbani on Screen & TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = "Filters out Katha/talk • Shows only verified Gurbani (≥65%)",
+                        text = "Auto-resets to New Shabad if 15–20 words don't match",
                         fontSize = 13.sp
                     )
                 }
@@ -347,7 +345,7 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Tracking ±12 pangtis (initial 2–3 words ≥65% Gurbani match)..."
+                if (isAnchorLocked) "Tracking ±12 pangtis ($currentWordCount/15 unmatched words before new Shabad search)..."
                 else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed • Non-Gurbani ignored)..."
                 else "Checking Gurbani match across all Banis (≥65% required)..."
             else
@@ -369,6 +367,7 @@ fun VoiceListenScreen(
                         .clickable {
                             isAnchorLocked = true
                             mainAnchorLineId = match.pangti.id
+                            castBridge.notifyPangtiMatched()
                             castBridge.notifyMainShabadLocked(true)
                             onShabadGuessed(match.pangti, false)
                         },

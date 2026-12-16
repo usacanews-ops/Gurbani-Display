@@ -138,6 +138,7 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var keepListeningLoop = false
 
     private var isShabadLocked = false
+    private var unmatchedWordsWhileLocked = 0
     private var lastVocalActivityMs = 0L
     private var lastMusicActivityMs = 0L
     private var lineBufferClearedForInterlude = false
@@ -177,7 +178,6 @@ object AndroidPlatformServices : PlatformCastBridge {
     override fun toggleStreamAudioMute() {
         val newMuted = !_isStreamAudioMuted.value
         _isStreamAudioMuted.value = newMuted
-        // On Android 13+, direct PCM tap reads audio before speaker volume, so 0.0f true mute works!
         val vol = if (newMuted) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) 0.0f else 0.28f
         } else {
@@ -210,10 +210,6 @@ object AndroidPlatformServices : PlatformCastBridge {
         activePcmPipeReadFd = null
     }
 
-    /**
-     * Taps ExoPlayer's decoded PCM audio frames, downmixes stereo -> mono,
-     * resamples to 16,000 Hz 16-bit PCM, and writes directly to the SpeechRecognizer pipe.
-     */
     @OptIn(UnstableApi::class)
     private fun createStreamPcmTapProcessor(): TeeAudioProcessor {
         return TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
@@ -233,7 +229,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                 val pipeOut = activePcmPipeWriteStream ?: return
                 if (!useDirectStreamPcmPipe || currentEncoding != C.ENCODING_PCM_16BIT) return
 
-                // Duplicate buffer so ExoPlayer's own playback cursor is untouched
                 val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
                 val totalShorts = dup.remaining() / 2
                 val frames = totalShorts / currentChannels
@@ -266,7 +261,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                     try {
                         pipeOut.write(outBytes, 0, outPos)
                     } catch (_: Exception) {
-                        // Pipe closed between SpeechRecognizer cycles; next cycle will reopen automatically
                     }
                 }
             }
@@ -637,6 +631,7 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     override fun notifyMainShabadLocked(isLocked: Boolean) {
         isShabadLocked = isLocked
+        unmatchedWordsWhileLocked = 0
         if (isLocked) {
             wordsBuffer.clear()
             _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
@@ -649,8 +644,14 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
     }
 
+    override fun notifyPangtiMatched() {
+        unmatchedWordsWhileLocked = 0
+        wordsBuffer.clear()
+    }
+
     override fun forceNewShabadSearch() {
         isShabadLocked = false
+        unmatchedWordsWhileLocked = 0
         wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
@@ -682,6 +683,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         useDirectStreamPcmPipe = directPcm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         keepListeningLoop = true
         _isListening.value = true
+        unmatchedWordsWhileLocked = 0
         wordsBuffer.clear()
         _liveRecognizedSpeech.value = ""
         lastVocalActivityMs = System.currentTimeMillis()
@@ -743,14 +745,24 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (!best.isNullOrBlank()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = if (isShabadLocked) 3 else 15
-                                val combined = (wordsBuffer.toList() + best)
+                                // Retain up to 20 words so if 15–20 words go unmatched, global discovery has full context
+                                val maxKeep = 20
+                                val combinedWords = (wordsBuffer.toList() + best)
                                     .joinToString(" ")
                                     .split(Regex("\\s+"))
                                     .filter { it.isNotBlank() }
                                     .takeLast(maxKeep)
-                                    .joinToString(" ")
-                                _liveRecognizedSpeech.value = combined
+
+                                if (isShabadLocked && combinedWords.size >= 15) {
+                                    isShabadLocked = false
+                                    unmatchedWordsWhileLocked = 0
+                                    _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
+                                    _voiceStatusMessage.value = "15+ words unmatched • Searching all Banis for new Shabad..."
+                                    if (_isStreamPlaying.value) {
+                                        _streamStatusMessage.value = "Direct Stream • 15+ words unmatched, searching new Shabad..."
+                                    }
+                                }
+                                _liveRecognizedSpeech.value = combinedWords.joinToString(" ")
                             }
                         }
 
@@ -765,10 +777,24 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (best.isNotEmpty()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = if (isShabadLocked) 3 else 15
-                                best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
+                                val maxKeep = 20
+                                val newWords = best.split(Regex("\\s+")).filter { it.isNotBlank() }
+                                newWords.forEach { w ->
                                     wordsBuffer.addLast(w)
                                     while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
+                                }
+
+                                if (isShabadLocked) {
+                                    unmatchedWordsWhileLocked += newWords.size
+                                    if (unmatchedWordsWhileLocked >= 15 || wordsBuffer.size >= 15) {
+                                        isShabadLocked = false
+                                        unmatchedWordsWhileLocked = 0
+                                        _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
+                                        _voiceStatusMessage.value = "15–20 words unmatched • Searching all Banis for new Shabad..."
+                                        if (_isStreamPlaying.value) {
+                                            _streamStatusMessage.value = "Direct Stream • 15–20 words unmatched, searching new Shabad..."
+                                        }
+                                    }
                                 }
                                 _liveRecognizedSpeech.value = wordsBuffer.joinToString(" ")
                             }
@@ -816,6 +842,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                 if (isShabadLocked) {
                     if (vocalGapMs >= 8000L && musicGapMs >= 8000L) {
                         isShabadLocked = false
+                        unmatchedWordsWhileLocked = 0
                         wordsBuffer.clear()
                         _liveRecognizedSpeech.value = ""
                         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
@@ -823,7 +850,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                         if (_isStreamPlaying.value) {
                             _streamStatusMessage.value = "Direct Stream • Searching for next Shabad..."
                         }
-                    } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
+                    } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude && unmatchedWordsWhileLocked < 12) {
                         lineBufferClearedForInterlude = true
                         wordsBuffer.clear()
                         _kirtanState.value = KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE
@@ -863,7 +890,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
         }
 
-        // Android 13+ Direct PCM Pipe: Feeds ExoPlayer's decoded audio directly into SpeechRecognizer without mic
         if (useDirectStreamPcmPipe && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
                 closeActivePcmPipe()

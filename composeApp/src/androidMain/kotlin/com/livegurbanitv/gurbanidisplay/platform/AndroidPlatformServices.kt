@@ -49,6 +49,7 @@ import java.net.URI
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArraySet
+import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
@@ -208,8 +209,8 @@ object AndroidPlatformServices : PlatformCastBridge {
                         }
                         setOnErrorListener { _, what, extra ->
                             _isStreamPlaying.value = false
-                            if (!_streamStatusMessage.value.startsWith("Stream connect failed")) {
-                                _streamStatusMessage.value = "Stream error ($what/$extra). Check URL or internet."
+                            if (!_streamStatusMessage.value.startsWith("Upstream error")) {
+                                _streamStatusMessage.value = "Stream error ($what/$extra). Try another preset or check URL."
                             }
                             stopVoiceListening()
                             true
@@ -244,10 +245,9 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     /**
-     * Raw TCP / TLS Socket Shoutcast & Icecast client (VLC-style).
-     * Accepts "ICY 200 OK" headers, follows HTTP 301/302 redirects,
-     * auto-unwraps .pls / .m3u playlists, strips headers up to \r\n\r\n,
-     * and yields the pure audio stream (audio/mpeg, audio/aac, or audio/ogg).
+     * Raw TCP / TLS Socket Shoutcast & Icecast client with explicit SNI support.
+     * Prevents TLS Connection Reset on reverse-proxied HTTPS Shoutcast ports (8442/8443),
+     * accepts "ICY 200 OK" headers, follows redirects, and auto-unwraps .pls / .m3u playlists.
      */
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private fun openShoutcastRawStream(rawUrl: String): Triple<Closeable, InputStream, ContentType> {
@@ -275,10 +275,17 @@ object AndroidPlatformServices : PlatformCastBridge {
 
             val rawSocket = Socket()
             rawSocket.soTimeout = 20000
+            rawSocket.tcpNoDelay = true
             rawSocket.connect(InetSocketAddress(host, port), 12000)
 
             val socket: Socket = if (isHttps) {
                 (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
+                    // Explicit SNI prevents Cloudflare/Nginx reverse proxies from resetting the connection
+                    val params = sslParameters
+                    if (!host.matches(Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$"))) {
+                        params.serverNames = listOf(SNIHostName(host))
+                    }
+                    sslParameters = params
                     startHandshake()
                 }
             } else {
@@ -286,12 +293,12 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
 
             val out: OutputStream = socket.getOutputStream()
-            val req = "GET $pathWithQuery HTTP/1.0\r\n" +
+            val req = "GET $pathWithQuery HTTP/1.1\r\n" +
                 "Host: $host:$port\r\n" +
                 "User-Agent: VLC/3.0.18 LibVLC/3.0.18\r\n" +
                 "Icy-MetaData: 0\r\n" +
                 "Accept: */*\r\n" +
-                "Connection: keep-alive\r\n\r\n"
+                "Connection: close\r\n\r\n"
             out.write(req.toByteArray(Charsets.US_ASCII))
             out.flush()
 
@@ -304,7 +311,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             }
 
             val statusLine = headerLines.firstOrNull().orEmpty()
-            if (statusLine.contains(" 301 ") || statusLine.contains(" 302 ") || statusLine.contains(" 307 ")) {
+            if (statusLine.contains(" 301 ") || statusLine.contains(" 302 ") || statusLine.contains(" 307 ") || statusLine.contains(" 308 ")) {
                 val locLine = headerLines.firstOrNull { it.startsWith("Location:", ignoreCase = true) }
                 val loc = locLine?.substringAfter(":")?.trim()
                 socket.close()
@@ -316,13 +323,12 @@ object AndroidPlatformServices : PlatformCastBridge {
 
             if (!statusLine.contains("200")) {
                 socket.close()
-                throw IllegalStateException("Upstream returned: $statusLine")
+                throw IllegalStateException("Server returned: $statusLine")
             }
 
             val ctLine = headerLines.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
                 ?.substringAfter(":")?.trim().orEmpty()
 
-            // Auto-unwrap .pls or .m3u playlist responses (e.g., File1=http://live.sgpc.net:4835/;)
             if (ctLine.contains("scpls", ignoreCase = true) ||
                 ctLine.contains("mpegurl", ignoreCase = true) ||
                 currentUrl.endsWith(".pls", ignoreCase = true) ||
@@ -743,14 +749,21 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 }
                                 var socketHandle: Closeable? = null
                                 var input: InputStream? = null
-                                try {
-                                    val triple = withContext(Dispatchers.IO) {
+                                val triple = try {
+                                    withContext(Dispatchers.IO) {
                                         openShoutcastRawStream(upstream)
                                     }
-                                    socketHandle = triple.first
-                                    input = triple.second
-                                    val contentType = triple.third
+                                } catch (e: Exception) {
+                                    _streamStatusMessage.value = "Upstream error: ${e.message}"
+                                    call.respond(HttpStatusCode.BadGateway, "Upstream error: ${e.message}")
+                                    return@get
+                                }
 
+                                socketHandle = triple.first
+                                input = triple.second
+                                val contentType = triple.third
+
+                                try {
                                     call.respondOutputStream(contentType = contentType) {
                                         val buf = ByteArray(8192)
                                         while (activeUpstreamStreamUrl.isNotEmpty()) {
@@ -760,11 +773,11 @@ object AndroidPlatformServices : PlatformCastBridge {
                                             flush()
                                         }
                                     }
-                                } catch (e: Exception) {
-                                    _streamStatusMessage.value = "Stream connect failed: ${e.message}"
+                                } catch (_: Exception) {
+                                    // Expected when Android MediaPlayer closes its initial probe request or user stops stream
                                 } finally {
-                                    try { input?.close() } catch (_: Exception) { }
-                                    try { socketHandle?.close() } catch (_: Exception) { }
+                                    try { input.close() } catch (_: Exception) { }
+                                    try { socketHandle.close() } catch (_: Exception) { }
                                 }
                             }
                             webSocket("/live") {

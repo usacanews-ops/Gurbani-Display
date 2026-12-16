@@ -6,8 +6,11 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -23,7 +26,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
 import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
@@ -54,6 +61,8 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArraySet
@@ -116,6 +125,13 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var streamRelayJob: Job? = null
     private val streamLogs = ArrayDeque<String>()
 
+    // Direct Digital PCM Pipe (bypasses physical mic on Android 13+)
+    @Volatile
+    private var useDirectStreamPcmPipe = false
+    @Volatile
+    private var activePcmPipeWriteStream: ParcelFileDescriptor.AutoCloseOutputStream? = null
+    private var activePcmPipeReadFd: ParcelFileDescriptor? = null
+
     private var muteRestoreJob: Job? = null
     private var restartCycleJob: Job? = null
     private var acousticWatchdogJob: Job? = null
@@ -161,7 +177,12 @@ object AndroidPlatformServices : PlatformCastBridge {
     override fun toggleStreamAudioMute() {
         val newMuted = !_isStreamAudioMuted.value
         _isStreamAudioMuted.value = newMuted
-        val vol = if (newMuted) 0.28f else 1.0f
+        // On Android 13+, direct PCM tap reads audio before speaker volume, so 0.0f true mute works!
+        val vol = if (newMuted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) 0.0f else 0.28f
+        } else {
+            1.0f
+        }
         activityRef?.get()?.runOnUiThread {
             try {
                 exoPlayer?.volume = vol
@@ -182,11 +203,76 @@ object AndroidPlatformServices : PlatformCastBridge {
         streamLogs.clear()
     }
 
+    private fun closeActivePcmPipe() {
+        try { activePcmPipeWriteStream?.close() } catch (_: Exception) { }
+        activePcmPipeWriteStream = null
+        try { activePcmPipeReadFd?.close() } catch (_: Exception) { }
+        activePcmPipeReadFd = null
+    }
+
     /**
-     * Streams Shoutcast/Icecast/MP3/AAC audio through our raw HTTP/1.0 local relay
-     * directly into ExoPlayer with a 1-second playback buffer so even 24–28 kbps
-     * streams start playing immediately while pa-IN SpeechRecognizer listens.
+     * Taps ExoPlayer's decoded PCM audio frames, downmixes stereo -> mono,
+     * resamples to 16,000 Hz 16-bit PCM, and writes directly to the SpeechRecognizer pipe.
      */
+    @OptIn(UnstableApi::class)
+    private fun createStreamPcmTapProcessor(): TeeAudioProcessor {
+        return TeeAudioProcessor(object : TeeAudioProcessor.AudioBufferSink {
+            private var currentSampleRate = 44100
+            private var currentChannels = 2
+            private var currentEncoding = C.ENCODING_PCM_16BIT
+            private var resamplePhase = 0.0
+
+            override fun flush(sampleRateHz: Int, channelCount: Int, encoding: Int) {
+                currentSampleRate = sampleRateHz.coerceAtLeast(8000)
+                currentChannels = channelCount.coerceAtLeast(1)
+                currentEncoding = encoding
+                resamplePhase = 0.0
+            }
+
+            override fun handleBuffer(buffer: ByteBuffer) {
+                val pipeOut = activePcmPipeWriteStream ?: return
+                if (!useDirectStreamPcmPipe || currentEncoding != C.ENCODING_PCM_16BIT) return
+
+                // Duplicate buffer so ExoPlayer's own playback cursor is untouched
+                val dup = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                val totalShorts = dup.remaining() / 2
+                val frames = totalShorts / currentChannels
+                if (frames <= 0) return
+
+                val step = currentSampleRate.toDouble() / 16000.0
+                val outEstimated = ((frames / step).toInt() + 4) * 2
+                val outBytes = ByteArray(outEstimated)
+                var outPos = 0
+
+                while (resamplePhase < frames) {
+                    val idx = resamplePhase.toInt()
+                    val monoSample: Int = if (currentChannels >= 2) {
+                        val l = dup.getShort(idx * currentChannels * 2).toInt()
+                        val r = dup.getShort((idx * currentChannels + 1) * 2).toInt()
+                        (l + r) / 2
+                    } else {
+                        dup.getShort(idx * 2).toInt()
+                    }
+
+                    if (outPos + 1 < outBytes.size) {
+                        outBytes[outPos++] = (monoSample and 0xFF).toByte()
+                        outBytes[outPos++] = ((monoSample shr 8) and 0xFF).toByte()
+                    }
+                    resamplePhase += step
+                }
+                resamplePhase -= frames
+
+                if (outPos > 0) {
+                    try {
+                        pipeOut.write(outBytes, 0, outPos)
+                    } catch (_: Exception) {
+                        // Pipe closed between SpeechRecognizer cycles; next cycle will reopen automatically
+                    }
+                }
+            }
+        })
+    }
+
     @OptIn(UnstableApi::class)
     override fun startStreamUrlPlayAndListen(streamUrl: String) {
         val act = activityRef?.get() ?: return
@@ -230,29 +316,36 @@ object AndroidPlatformServices : PlatformCastBridge {
                     }
                 }
 
-                // No file extension so ExoPlayer auto-sniffs MP3 / AAC / AAC+ / OGG bytes cleanly
                 val localStreamUrl = "http://127.0.0.1:$relayPort/stream"
-                appendStreamLog("3. Starting ExoPlayer (1s buffer)...")
+                appendStreamLog("3. Starting ExoPlayer (Direct Digital PCM)...")
 
                 withContext(Dispatchers.Main) {
                     try {
                         val loadControl = DefaultLoadControl.Builder()
-                            .setBufferDurationsMs(
-                                2000, // minBufferMs
-                                10000, // maxBufferMs
-                                1000, // bufferForPlaybackMs (starts in ~1s even at 28 kbps)
-                                1500 // bufferForPlaybackAfterRebufferMs
-                            )
+                            .setBufferDurationsMs(2000, 10000, 1000, 1500)
                             .build()
 
-                        val player = ExoPlayer.Builder(act)
+                        val pcmTap = createStreamPcmTapProcessor()
+                        val renderersFactory = object : DefaultRenderersFactory(act) {
+                            override fun buildAudioSink(
+                                context: Context,
+                                enableFloatOutput: Boolean,
+                                enableAudioTrackPlaybackParams: Boolean
+                            ): AudioSink {
+                                return DefaultAudioSink.Builder(context)
+                                    .setAudioProcessors(arrayOf(pcmTap))
+                                    .build()
+                            }
+                        }
+
+                        val player = ExoPlayer.Builder(act, renderersFactory)
                             .setLoadControl(loadControl)
                             .setAudioAttributes(
                                 AudioAttributes.Builder()
                                     .setUsage(C.USAGE_MEDIA)
                                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                                     .build(),
-                                false // Do not fight SpeechRecognizer for audio focus
+                                false
                             )
                             .build()
 
@@ -267,8 +360,17 @@ object AndroidPlatformServices : PlatformCastBridge {
                                     Player.STATE_READY -> {
                                         if (!_isStreamPlaying.value) {
                                             _isStreamPlaying.value = true
-                                            appendStreamLog("5. Playing live! Listening (pa-IN)...")
-                                            startVoiceListeningInternal(fromStream = true)
+                                            val directMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                                            appendStreamLog(
+                                                if (directMode)
+                                                    "5. Direct Digital Audio -> pa-IN (Mic Off!)"
+                                                else
+                                                    "5. Playing live! Listening (pa-IN)..."
+                                            )
+                                            startVoiceListeningInternal(
+                                                fromStream = true,
+                                                directPcm = directMode
+                                            )
                                         }
                                     }
                                     Player.STATE_ENDED -> {
@@ -286,7 +388,12 @@ object AndroidPlatformServices : PlatformCastBridge {
                             }
                         })
 
-                        player.volume = if (_isStreamAudioMuted.value) 0.28f else 1.0f
+                        val vol = if (_isStreamAudioMuted.value) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) 0.0f else 0.28f
+                        } else {
+                            1.0f
+                        }
+                        player.volume = vol
                         player.setMediaItem(MediaItem.fromUri(localStreamUrl))
                         player.prepare()
                         player.playWhenReady = true
@@ -376,7 +483,9 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     override fun stopStreamUrlPlayAndListen() {
         _isStreamPlaying.value = false
+        useDirectStreamPcmPipe = false
         activeUpstreamStreamUrl = ""
+        closeActivePcmPipe()
         streamRelayJob?.cancel()
         streamRelayJob = null
         try { streamRelaySocket?.close() } catch (_: Exception) { }
@@ -533,7 +642,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
             _voiceStatusMessage.value = "Shabad Locked • Matching initial 2–3 words (≥65%)"
             if (_isStreamPlaying.value) {
-                _streamStatusMessage.value = "Playing Stream • Shabad Locked (2–3 words ≥65%)"
+                _streamStatusMessage.value = "Direct Stream • Shabad Locked (2–3 words ≥65%)"
             }
         } else {
             _kirtanState.value = if (_isListening.value) KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
@@ -547,7 +656,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
         _voiceStatusMessage.value = "New Shabad Mode • Listening for 6–8+ words (≥65%)..."
         if (_isStreamPlaying.value) {
-            _streamStatusMessage.value = "Playing Stream • Searching all Banis (6–8+ words)..."
+            _streamStatusMessage.value = "Direct Stream • Searching all Banis (6–8+ words)..."
         }
     }
 
@@ -555,10 +664,10 @@ object AndroidPlatformServices : PlatformCastBridge {
         if (_isStreamPlaying.value) {
             stopStreamUrlPlayAndListen()
         }
-        startVoiceListeningInternal(fromStream = false)
+        startVoiceListeningInternal(fromStream = false, directPcm = false)
     }
 
-    private fun startVoiceListeningInternal(fromStream: Boolean) {
+    private fun startVoiceListeningInternal(fromStream: Boolean, directPcm: Boolean) {
         val act = activityRef?.get() ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
@@ -570,6 +679,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
+        useDirectStreamPcmPipe = directPcm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         keepListeningLoop = true
         _isListening.value = true
         wordsBuffer.clear()
@@ -590,6 +700,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
+                            val modeTag = if (useDirectStreamPcmPipe) "Direct Stream (No Mic)" else "Playing Stream"
                             val msg = when (_kirtanState.value) {
                                 KirtanTrackingState.LOCKED_SHABAD_FAST_3_4 ->
                                     "Shabad Locked • Tracking initial 2–3 words (≥65%)..."
@@ -600,7 +711,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                             }
                             _voiceStatusMessage.value = msg
                             if (fromStream || _isStreamPlaying.value) {
-                                _streamStatusMessage.value = "Playing Stream • $msg"
+                                _streamStatusMessage.value = "$modeTag • $msg"
                             }
                         }
 
@@ -710,7 +821,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
                         _voiceStatusMessage.value = "Shabad ended • Listening for 6–8+ words of next Shabad..."
                         if (_isStreamPlaying.value) {
-                            _streamStatusMessage.value = "Playing Stream • Searching for next Shabad..."
+                            _streamStatusMessage.value = "Direct Stream • Searching for next Shabad..."
                         }
                     } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
                         lineBufferClearedForInterlude = true
@@ -742,7 +853,7 @@ object AndroidPlatformServices : PlatformCastBridge {
         val completeSilenceMs = if (isShabadLocked) 1400L else 4800L
         val possibleSilenceMs = if (isShabadLocked) 950L else 3600L
 
-        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pa-IN")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "pa-IN")
@@ -751,10 +862,33 @@ object AndroidPlatformServices : PlatformCastBridge {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
         }
+
+        // Android 13+ Direct PCM Pipe: Feeds ExoPlayer's decoded audio directly into SpeechRecognizer without mic
+        if (useDirectStreamPcmPipe && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                closeActivePcmPipe()
+                val pipe = ParcelFileDescriptor.createPipe()
+                val readFd = pipe[0]
+                val writeFd = pipe[1]
+                activePcmPipeReadFd = readFd
+                activePcmPipeWriteStream = ParcelFileDescriptor.AutoCloseOutputStream(writeFd)
+
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+            } catch (_: Exception) {
+                closeActivePcmPipe()
+            }
+        }
+
+        return intent
     }
 
     override fun stopVoiceListening() {
         keepListeningLoop = false
+        useDirectStreamPcmPipe = false
+        closeActivePcmPipe()
         restartCycleJob?.cancel()
         acousticWatchdogJob?.cancel()
         muteSystemBeepTemporarily(550L)

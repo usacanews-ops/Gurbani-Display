@@ -42,6 +42,7 @@ interface PlatformCastBridge {
     fun startVoiceListening()
     fun stopVoiceListening()
     fun notifyMainShabadLocked(isLocked: Boolean) {}
+    fun notifyPangtiMatched() {}
     fun forceNewShabadSearch() {}
 
     // Internet Audio Stream URL Controls (Plays stream + Listens via pa-IN Recognizer)

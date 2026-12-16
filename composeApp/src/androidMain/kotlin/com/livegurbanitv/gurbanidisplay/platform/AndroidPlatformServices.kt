@@ -1,6 +1,7 @@
 package com.livegurbanitv.gurbanidisplay.platform
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -33,11 +34,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.InputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.net.URL
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArraySet
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.time.Duration.Companion.seconds
 
 object AndroidPlatformServices : PlatformCastBridge {
@@ -48,6 +58,8 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var pendingStreamUrlAfterPerm: String? = null
 
     private var activePort: Int = 51430
+    @Volatile
+    private var activeUpstreamStreamUrl: String = ""
 
     private val _isServerRunning = MutableStateFlow(false)
     override val isServerRunning: StateFlow<Boolean> = _isServerRunning
@@ -131,7 +143,6 @@ object AndroidPlatformServices : PlatformCastBridge {
     override fun toggleStreamAudioMute() {
         val newMuted = !_isStreamAudioMuted.value
         _isStreamAudioMuted.value = newMuted
-        // Keep a low audible level (0.28f) when "Low Vol" is active so the Punjabi recognizer still hears the stream clearly
         val vol = if (newMuted) 0.28f else 1.0f
         try {
             mediaPlayer?.setVolume(vol, vol)
@@ -139,8 +150,9 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     /**
-     * Plays the Internet Kirtan audio stream on the app AND listens to it using
-     * Google's Punjabi (pa-IN) SpeechRecognizer, filtering strictly for Gurbani verses.
+     * Routes the Shoutcast/Icecast/HTTPS stream through the local Ktor relay (/stream-proxy)
+     * using VLC-compatible headers and SSL handling so Android MediaPlayer plays it reliably
+     * while Google's Punjabi (pa-IN) SpeechRecognizer listens and projects verified Gurbani.
      */
     override fun startStreamUrlPlayAndListen(streamUrl: String) {
         val act = activityRef?.get() ?: return
@@ -151,48 +163,76 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        stopStreamUrlPlayAndListen()
-        _streamStatusMessage.value = "Buffering audio stream..."
+        // Clean any accidental markdown link paste like "[https://...](https://...)"
+        val cleanedUrl = streamUrl.trim()
+            .substringAfter("](")
+            .removePrefix("[")
+            .removeSuffix(")")
+            .trim()
 
-        try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                setDataSource(streamUrl)
-                setOnPreparedListener { player ->
-                    val vol = if (_isStreamAudioMuted.value) 0.28f else 1.0f
-                    player.setVolume(vol, vol)
-                    player.start()
-                    _isStreamPlaying.value = true
-                    _streamStatusMessage.value = "Playing Stream • Listening for Gurbani (pa-IN)..."
-                    startVoiceListeningInternal(fromStream = true)
-                }
-                setOnErrorListener { _, what, extra ->
-                    _isStreamPlaying.value = false
-                    _streamStatusMessage.value = "Stream playback error ($what/$extra). Check URL."
-                    stopVoiceListening()
-                    true
-                }
-                setOnCompletionListener {
-                    _isStreamPlaying.value = false
-                    _streamStatusMessage.value = "Stream ended"
-                    stopVoiceListening()
-                }
-                prepareAsync()
+        if (cleanedUrl.isBlank()) return
+
+        stopStreamUrlPlayAndListen()
+        activeUpstreamStreamUrl = cleanedUrl
+        _streamStatusMessage.value = "Connecting to Kirtan stream..."
+
+        if (!_isServerRunning.value) {
+            startLocalDisplayServer(activePort)
+        }
+
+        serverScope.launch {
+            // Ensure local Ktor relay is bound before pointing MediaPlayer to 127.0.0.1
+            var waitTries = 0
+            while (!_isServerRunning.value && waitTries < 20) {
+                delay(100L)
+                waitTries++
             }
-            mediaPlayer = mp
-        } catch (e: Exception) {
-            _isStreamPlaying.value = false
-            _streamStatusMessage.value = "Invalid stream URL: ${e.message}"
+
+            val proxyUrl = "http://127.0.0.1:$activePort/stream-proxy?t=${System.currentTimeMillis()}"
+
+            withContext(Dispatchers.Main) {
+                try {
+                    val mp = MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build()
+                        )
+                        setDataSource(proxyUrl)
+                        setOnPreparedListener { player ->
+                            val vol = if (_isStreamAudioMuted.value) 0.28f else 1.0f
+                            player.setVolume(vol, vol)
+                            player.start()
+                            _isStreamPlaying.value = true
+                            _streamStatusMessage.value = "Playing Stream • Listening for Gurbani (pa-IN)..."
+                            startVoiceListeningInternal(fromStream = true)
+                        }
+                        setOnErrorListener { _, what, extra ->
+                            _isStreamPlaying.value = false
+                            _streamStatusMessage.value = "Stream error ($what/$extra). Retrying or check URL."
+                            stopVoiceListening()
+                            true
+                        }
+                        setOnCompletionListener {
+                            _isStreamPlaying.value = false
+                            _streamStatusMessage.value = "Stream ended"
+                            stopVoiceListening()
+                        }
+                        prepareAsync()
+                    }
+                    mediaPlayer = mp
+                } catch (e: Exception) {
+                    _isStreamPlaying.value = false
+                    _streamStatusMessage.value = "Stream failed: ${e.message}"
+                }
+            }
         }
     }
 
     override fun stopStreamUrlPlayAndListen() {
         _isStreamPlaying.value = false
+        activeUpstreamStreamUrl = ""
         try {
             mediaPlayer?.stop()
             mediaPlayer?.reset()
@@ -201,6 +241,47 @@ object AndroidPlatformServices : PlatformCastBridge {
         mediaPlayer = null
         _streamStatusMessage.value = "Stream stopped"
         stopVoiceListening()
+    }
+
+    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
+    private fun openUpstreamAudioConnection(rawUrl: String): Pair<HttpURLConnection, InputStream> {
+        var currentUrl = rawUrl
+        var redirects = 0
+
+        val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+        })
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(null, trustAllCerts, SecureRandom())
+        }
+
+        while (redirects < 5) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 12000
+                readTimeout = 20000
+                setRequestProperty("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
+                setRequestProperty("Icy-MetaData", "0")
+                setRequestProperty("Accept", "*/*")
+                if (this is HttpsURLConnection) {
+                    sslSocketFactory = sslContext.socketFactory
+                    setHostnameVerifier { _, _ -> true }
+                }
+            }
+
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location") ?: break
+                conn.disconnect()
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                redirects++
+            } else {
+                return conn to conn.inputStream
+            }
+        }
+        throw IllegalStateException("Too many redirects for stream URL")
     }
 
     override fun notifyMainShabadLocked(isLocked: Boolean) {
@@ -569,6 +650,43 @@ object AndroidPlatformServices : PlatformCastBridge {
                             }
                             get("/ping") {
                                 call.respondText("OK - Live Gurbani TV Active on $freePort", ContentType.Text.Plain)
+                            }
+                            // Local Shoutcast/Icecast/HTTPS audio relay for Android MediaPlayer
+                            get("/stream-proxy") {
+                                val upstream = activeUpstreamStreamUrl
+                                if (upstream.isBlank()) {
+                                    call.respond(HttpStatusCode.NotFound, "No active stream URL")
+                                    return@get
+                                }
+                                var conn: HttpURLConnection? = null
+                                var input: InputStream? = null
+                                try {
+                                    val pair = withContext(Dispatchers.IO) {
+                                        openUpstreamAudioConnection(upstream)
+                                    }
+                                    conn = pair.first
+                                    input = pair.second
+                                    val contentType = conn.contentType?.let {
+                                        runCatching { ContentType.parse(it) }.getOrNull()
+                                    } ?: ContentType.Audio.MPEG
+
+                                    call.respondOutputStream(contentType = contentType) {
+                                        val buf = ByteArray(8192)
+                                        while (activeUpstreamStreamUrl.isNotEmpty()) {
+                                            val read = input.read(buf)
+                                            if (read == -1) break
+                                            write(buf, 0, read)
+                                            flush()
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        _streamStatusMessage.value = "Upstream stream error: ${e.message}"
+                                    }
+                                } finally {
+                                    try { input?.close() } catch (_: Exception) { }
+                                    try { conn?.disconnect() } catch (_: Exception) { }
+                                }
                             }
                             webSocket("/live") {
                                 sessions.add(this)

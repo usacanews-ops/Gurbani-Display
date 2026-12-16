@@ -66,7 +66,7 @@ fun VoiceListenScreen(
         spokenText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
     }
 
-    // Automatically unlock when 15–20 words fail to match anything or Shabad ends
+    // Automatically unlock when 20–25 words fail to match anything or Shabad ends
     LaunchedEffect(kirtanState) {
         if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
             isAnchorLocked = false
@@ -307,8 +307,8 @@ fun VoiceListenScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show Gurbani on Screen & TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = "Auto-resets to New Shabad if 15–20 words don't match",
-                        fontSize = 13.sp
+                        text = "Locks via 6–15 words • Next line via 2–3 words • Resets after 20–25 unmatched",
+                        fontSize = 12.sp
                     )
                 }
                 Switch(
@@ -345,9 +345,9 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Tracking ±12 pangtis ($currentWordCount/15 unmatched words before new Shabad search)..."
-                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed • Non-Gurbani ignored)..."
-                else "Checking Gurbani match across all Banis (≥65% required)..."
+                if (isAnchorLocked) "Tracking ±12 pangtis via 2–3 initial words ($currentWordCount/20–25 unmatched before new Shabad)..."
+                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed for 6–15 word Shabad lock)..."
+                else "Matching 6–15 words across 2–3 pangtis (≥65% probability)..."
             else
                 "Verified Gurbani Matches (≥65%):",
             fontSize = 15.sp,

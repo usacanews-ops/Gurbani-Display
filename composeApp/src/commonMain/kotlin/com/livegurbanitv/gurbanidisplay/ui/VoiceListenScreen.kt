@@ -138,7 +138,7 @@ fun VoiceListenScreen(
                     )
                 }
                 val topNew = rareNewMatch.firstOrNull()
-                if (topNew != null && topNew.pangti.shabadId != activeShabad?.id) {
+                if (topNew != null && topNew.pangti.shabadId != activeShabad?.shabadId) {
                     unmatchedPhraseBuffer = ""
                     lastLocalMatchMark = TimeSource.Monotonic.markNow()
                     lastProjectionMark = TimeSource.Monotonic.markNow()

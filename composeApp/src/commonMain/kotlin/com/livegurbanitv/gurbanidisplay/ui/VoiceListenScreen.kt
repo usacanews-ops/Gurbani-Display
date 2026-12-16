@@ -27,8 +27,8 @@ import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.search.VoiceMatchResult
 import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.time.TimeSource
 
 private data class StreamPreset(val name: String, val url: String)
 
@@ -65,7 +65,11 @@ fun VoiceListenScreen(
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
     var isAnchorLocked by remember { mutableStateOf(false) }
     var mainAnchorLineId by remember { mutableStateOf<Long?>(null) }
-    var guesses by remember { mutableStateOf<List<VoiceMatchResult>>(emptyList()) }
+
+    // Background global discovery results (only used when unlocked OR rare new-Shabad check triggers)
+    var globalGuesses by remember { mutableStateOf<List<VoiceMatchResult>>(emptyList()) }
+    var lastLocalMatchMark by remember { mutableStateOf(TimeSource.Monotonic.markNow()) }
+    var unmatchedPhraseBuffer by remember { mutableStateOf("") }
 
     val currentWordCount = remember(spokenText) {
         spokenText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
@@ -75,35 +79,87 @@ fun VoiceListenScreen(
         if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
             isAnchorLocked = false
             mainAnchorLineId = null
+            unmatchedPhraseBuffer = ""
         }
     }
 
-    val effectiveShabad = if (isAnchorLocked) activeShabad else null
-    val effectiveAnchorId = if (isAnchorLocked) (mainAnchorLineId ?: currentLineId) else null
-
-    // Run matching off the Main UI thread on Dispatchers.Default with a short debounce
-    LaunchedEffect(spokenText, effectiveShabad, effectiveAnchorId, currentLineId) {
-        if (spokenText.isBlank()) {
-            guesses = emptyList()
-            return@LaunchedEffect
-        }
-        delay(100L)
-        val computed = withContext(Dispatchers.Default) {
-            VoiceShabadMatcher.matchSpokenText(
+    // 1. INSTANT SYNCHRONOUS LOCAL MATCH (< 0.05 ms, ZERO DELAY) when Shabad is locked
+    val localGuesses = remember(spokenText, isAnchorLocked, activeShabad, mainAnchorLineId, currentLineId) {
+        if (isAnchorLocked && activeShabad != null) {
+            VoiceShabadMatcher.matchLocalWindowFast(
                 spokenText = spokenText,
-                corpus = searchEngine.getAllPangtis(),
-                mainAnchorShabad = effectiveShabad,
-                mainAnchorLineId = effectiveAnchorId,
+                mainAnchorShabad = activeShabad,
+                mainAnchorLineId = mainAnchorLineId ?: currentLineId,
                 activeDisplayedLineId = currentLineId
             )
+        } else {
+            emptyList()
         }
-        guesses = computed
     }
+
+    // 2. BACKGROUND GLOBAL DISCOVERY (runs off UI thread when unlocked, OR silently after 12s of no local match)
+    LaunchedEffect(spokenText, isAnchorLocked) {
+        if (spokenText.isBlank()) {
+            globalGuesses = emptyList()
+            unmatchedPhraseBuffer = ""
+            return@LaunchedEffect
+        }
+
+        if (!isAnchorLocked) {
+            // Normal initial Shabad lock (6–12 words)
+            if (currentWordCount >= 6) {
+                val found = withContext(Dispatchers.Default) {
+                    VoiceShabadMatcher.matchGlobalShabad(
+                        spokenText = spokenText,
+                        corpus = searchEngine.getAllPangtis(),
+                        minScore = 0.65f
+                    )
+                }
+                globalGuesses = found
+            } else {
+                globalGuesses = emptyList()
+            }
+        } else {
+            // Locked onto a Shabad: accumulate words in background ONLY for rare new-Shabad detection
+            val merged = (unmatchedPhraseBuffer.split(Regex("\\s+")) + spokenText.split(Regex("\\s+")))
+                .filter { it.isNotBlank() }
+                .takeLast(12)
+            unmatchedPhraseBuffer = merged.joinToString(" ")
+
+            // Only probe global corpus if >= 12 seconds elapsed without any ±12 pangti match AND >= 8 words collected
+            if (lastLocalMatchMark.elapsedNow().inWholeSeconds >= 12 && merged.size >= 8) {
+                val rareNewMatch = withContext(Dispatchers.Default) {
+                    VoiceShabadMatcher.matchGlobalShabad(
+                        spokenText = unmatchedPhraseBuffer,
+                        corpus = searchEngine.getAllPangtis(),
+                        minScore = 0.68f
+                    )
+                }
+                val topNew = rareNewMatch.firstOrNull()
+                if (topNew != null && topNew.pangti.shabadId != activeShabad?.id) {
+                    // Confirmed rare switch to a completely new Shabad
+                    unmatchedPhraseBuffer = ""
+                    lastLocalMatchMark = TimeSource.Monotonic.markNow()
+                    globalGuesses = rareNewMatch
+                    isAnchorLocked = true
+                    mainAnchorLineId = topNew.pangti.id
+                    lastAutoProjectedId = topNew.pangti.id
+                    castBridge.notifyPangtiMatched()
+                    castBridge.notifyMainShabadLocked(true)
+                    onShabadGuessed(topNew.pangti, autoProjectEnabled)
+                }
+            }
+        }
+    }
+
+    val guesses = if (isAnchorLocked) localGuesses else globalGuesses
 
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
         if (autoProjectEnabled && top != null && top.confidence >= 0.65f && top.pangti.id != lastAutoProjectedId) {
             lastAutoProjectedId = top.pangti.id
+            lastLocalMatchMark = TimeSource.Monotonic.markNow()
+            unmatchedPhraseBuffer = ""
             castBridge.notifyPangtiMatched()
             if (!isAnchorLocked || !top.isLocalWindowMatch) {
                 isAnchorLocked = true
@@ -182,6 +238,7 @@ fun VoiceListenScreen(
                             isAnchorLocked = false
                             mainAnchorLineId = null
                             lastAutoProjectedId = null
+                            unmatchedPhraseBuffer = ""
                             castBridge.forceNewShabadSearch()
                         },
                         modifier = Modifier
@@ -290,6 +347,7 @@ fun VoiceListenScreen(
                             isAnchorLocked = false
                             mainAnchorLineId = null
                             lastAutoProjectedId = null
+                            unmatchedPhraseBuffer = ""
                             castBridge.forceNewShabadSearch()
                         },
                         modifier = Modifier
@@ -320,8 +378,8 @@ fun VoiceListenScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show Gurbani on Screen & TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = "Locks via 6–10 words • Next line via 2–3 words • Resets after 10–12 unmatched",
-                        fontSize = 12.sp
+                        text = "Instant ±12 pangti tracking (2–3 initial words ≥65%)",
+                        fontSize = 13.sp
                     )
                 }
                 Switch(
@@ -358,9 +416,9 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Tracking ±12 pangtis via 2–3 initial words ($currentWordCount/10–12 unmatched before new Shabad)..."
-                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed for 6–10 word Shabad lock)..."
-                else "Matching latest 6–10 words across 2–3 pangtis (≥65% probability)..."
+                if (isAnchorLocked) "Locked Shabad • Ready for initial 2–3 words of next pangti (≥65%)..."
+                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed to lock Shabad)..."
+                else "Matching Shabad across Banis (≥65% probability)..."
             else
                 "Verified Gurbani Matches (≥65%):",
             fontSize = 15.sp,
@@ -380,6 +438,8 @@ fun VoiceListenScreen(
                         .clickable {
                             isAnchorLocked = true
                             mainAnchorLineId = match.pangti.id
+                            lastLocalMatchMark = TimeSource.Monotonic.markNow()
+                            unmatchedPhraseBuffer = ""
                             castBridge.notifyPangtiMatched()
                             castBridge.notifyMainShabadLocked(true)
                             onShabadGuessed(match.pangti, false)

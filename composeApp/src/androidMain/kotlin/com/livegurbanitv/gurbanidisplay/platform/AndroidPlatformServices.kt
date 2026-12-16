@@ -33,19 +33,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.WeakReference
-import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
-import java.net.URL
+import java.net.Socket
+import java.net.URI
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.CopyOnWriteArraySet
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.time.Duration.Companion.seconds
@@ -149,11 +154,6 @@ object AndroidPlatformServices : PlatformCastBridge {
         } catch (_: Exception) { }
     }
 
-    /**
-     * Routes the Shoutcast/Icecast/HTTPS stream through the local Ktor relay (/stream-proxy)
-     * using VLC-compatible headers and SSL handling so Android MediaPlayer plays it reliably
-     * while Google's Punjabi (pa-IN) SpeechRecognizer listens and projects verified Gurbani.
-     */
     override fun startStreamUrlPlayAndListen(streamUrl: String) {
         val act = activityRef?.get() ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -163,7 +163,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        // Clean any accidental markdown link paste like "[https://...](https://...)"
         val cleanedUrl = streamUrl.trim()
             .substringAfter("](")
             .removePrefix("[")
@@ -181,9 +180,8 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
 
         serverScope.launch {
-            // Ensure local Ktor relay is bound before pointing MediaPlayer to 127.0.0.1
             var waitTries = 0
-            while (!_isServerRunning.value && waitTries < 20) {
+            while (!_isServerRunning.value && waitTries < 25) {
                 delay(100L)
                 waitTries++
             }
@@ -210,7 +208,9 @@ object AndroidPlatformServices : PlatformCastBridge {
                         }
                         setOnErrorListener { _, what, extra ->
                             _isStreamPlaying.value = false
-                            _streamStatusMessage.value = "Stream error ($what/$extra). Retrying or check URL."
+                            if (!_streamStatusMessage.value.startsWith("Stream connect failed")) {
+                                _streamStatusMessage.value = "Stream error ($what/$extra). Check URL or internet."
+                            }
                             stopVoiceListening()
                             true
                         }
@@ -243,8 +243,14 @@ object AndroidPlatformServices : PlatformCastBridge {
         stopVoiceListening()
     }
 
+    /**
+     * Raw TCP / TLS Socket Shoutcast & Icecast client (VLC-style).
+     * Unlike HttpURLConnection, this natively accepts "ICY 200 OK" headers,
+     * follows HTTP 301/302 redirects, strips header lines up to \r\n\r\n,
+     * and yields the pure audio stream (audio/mpeg or audio/aacp).
+     */
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private fun openUpstreamAudioConnection(rawUrl: String): Pair<HttpURLConnection, InputStream> {
+    private fun openShoutcastRawStream(rawUrl: String): Triple<Closeable, InputStream, ContentType> {
         var currentUrl = rawUrl
         var redirects = 0
 
@@ -258,30 +264,83 @@ object AndroidPlatformServices : PlatformCastBridge {
         }
 
         while (redirects < 5) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 12000
-                readTimeout = 20000
-                setRequestProperty("User-Agent", "VLC/3.0.18 LibVLC/3.0.18")
-                setRequestProperty("Icy-MetaData", "0")
-                setRequestProperty("Accept", "*/*")
-                if (this is HttpsURLConnection) {
-                    sslSocketFactory = sslContext.socketFactory
-                    setHostnameVerifier { _, _ -> true }
-                }
+            val uri = URI(currentUrl)
+            val isHttps = uri.scheme.equals("https", ignoreCase = true)
+            val host = uri.host ?: throw IllegalArgumentException("Invalid host in URL")
+            val port = if (uri.port > 0) uri.port else if (isHttps) 443 else 80
+            val pathWithQuery = buildString {
+                append(if (uri.rawPath.isNullOrEmpty()) "/" else uri.rawPath)
+                if (!uri.rawQuery.isNullOrEmpty()) append("?").append(uri.rawQuery)
             }
 
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val loc = conn.getHeaderField("Location") ?: break
-                conn.disconnect()
-                currentUrl = URL(URL(currentUrl), loc).toString()
-                redirects++
+            val rawSocket = Socket()
+            rawSocket.soTimeout = 20000
+            rawSocket.connect(InetSocketAddress(host, port), 12000)
+
+            val socket: Socket = if (isHttps) {
+                (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
+                    startHandshake()
+                }
             } else {
-                return conn to conn.inputStream
+                rawSocket
             }
+
+            val out: OutputStream = socket.getOutputStream()
+            val req = "GET $pathWithQuery HTTP/1.0\r\n" +
+                "Host: $host:$port\r\n" +
+                "User-Agent: VLC/3.0.18 LibVLC/3.0.18\r\n" +
+                "Icy-MetaData: 0\r\n" +
+                "Accept: */*\r\n" +
+                "Connection: keep-alive\r\n\r\n"
+            out.write(req.toByteArray(Charsets.US_ASCII))
+            out.flush()
+
+            val bufferedIn = BufferedInputStream(socket.getInputStream(), 16384)
+            val headerLines = ArrayList<String>()
+            while (true) {
+                val line = readAsciiLine(bufferedIn) ?: break
+                if (line.isEmpty()) break
+                headerLines.add(line)
+            }
+
+            val statusLine = headerLines.firstOrNull().orEmpty()
+            if (statusLine.contains(" 301 ") || statusLine.contains(" 302 ") || statusLine.contains(" 307 ")) {
+                val locLine = headerLines.firstOrNull { it.startsWith("Location:", ignoreCase = true) }
+                val loc = locLine?.substringAfter(":")?.trim()
+                socket.close()
+                if (loc.isNullOrEmpty()) throw IllegalStateException("Redirect without Location")
+                currentUrl = URI(currentUrl).resolve(loc).toString()
+                redirects++
+                continue
+            }
+
+            if (!statusLine.contains("200")) {
+                socket.close()
+                throw IllegalStateException("Upstream returned: $statusLine")
+            }
+
+            val ctLine = headerLines.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
+                ?.substringAfter(":")?.trim().orEmpty()
+            val contentType = when {
+                ctLine.contains("aac", ignoreCase = true) -> ContentType.parse("audio/aac")
+                ctLine.contains("ogg", ignoreCase = true) -> ContentType.Audio.OGG
+                else -> ContentType.Audio.MPEG
+            }
+
+            return Triple(socket, bufferedIn, contentType)
         }
-        throw IllegalStateException("Too many redirects for stream URL")
+        throw IllegalStateException("Too many redirects")
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (baos.size() == 0) null else baos.toString("US-ASCII")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) baos.write(b)
+        }
+        return baos.toString("US-ASCII")
     }
 
     override fun notifyMainShabadLocked(isLocked: Boolean) {
@@ -651,24 +710,22 @@ object AndroidPlatformServices : PlatformCastBridge {
                             get("/ping") {
                                 call.respondText("OK - Live Gurbani TV Active on $freePort", ContentType.Text.Plain)
                             }
-                            // Local Shoutcast/Icecast/HTTPS audio relay for Android MediaPlayer
+                            // Raw Shoutcast/Icecast/HTTPS socket relay for Android MediaPlayer
                             get("/stream-proxy") {
                                 val upstream = activeUpstreamStreamUrl
                                 if (upstream.isBlank()) {
                                     call.respond(HttpStatusCode.NotFound, "No active stream URL")
                                     return@get
                                 }
-                                var conn: HttpURLConnection? = null
+                                var socketHandle: Closeable? = null
                                 var input: InputStream? = null
                                 try {
-                                    val pair = withContext(Dispatchers.IO) {
-                                        openUpstreamAudioConnection(upstream)
+                                    val triple = withContext(Dispatchers.IO) {
+                                        openShoutcastRawStream(upstream)
                                     }
-                                    conn = pair.first
-                                    input = pair.second
-                                    val contentType = conn.contentType?.let {
-                                        runCatching { ContentType.parse(it) }.getOrNull()
-                                    } ?: ContentType.Audio.MPEG
+                                    socketHandle = triple.first
+                                    input = triple.second
+                                    val contentType = triple.third
 
                                     call.respondOutputStream(contentType = contentType) {
                                         val buf = ByteArray(8192)
@@ -680,12 +737,10 @@ object AndroidPlatformServices : PlatformCastBridge {
                                         }
                                     }
                                 } catch (e: Exception) {
-                                    withContext(Dispatchers.Main) {
-                                        _streamStatusMessage.value = "Upstream stream error: ${e.message}"
-                                    }
+                                    _streamStatusMessage.value = "Stream connect failed: ${e.message}"
                                 } finally {
                                     try { input?.close() } catch (_: Exception) { }
-                                    try { conn?.disconnect() } catch (_: Exception) { }
+                                    try { socketHandle?.close() } catch (_: Exception) { }
                                 }
                             }
                             webSocket("/live") {

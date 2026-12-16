@@ -23,7 +23,7 @@ object VoiceShabadMatcher {
     private var reusableHitCounts = IntArray(0)
 
     // Pre-cached opening & ending phonetic skeletons for the locked Shabad
-    private var cachedLockedShabadId: Long = -1L
+    private var cachedLockedShabadId: Int = -1
     private var cachedLockedLineCount: Int = -1
     private var lockedOpenGurmukhi2: Array<String> = emptyArray()
     private var lockedOpenRoman2: Array<String> = emptyArray()

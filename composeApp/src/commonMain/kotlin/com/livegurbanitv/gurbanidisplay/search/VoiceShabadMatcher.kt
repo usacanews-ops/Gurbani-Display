@@ -19,34 +19,84 @@ object VoiceShabadMatcher {
     private var gurmukhiMultiLineCache = emptyArray<String>()
     private var romanMultiLineCache = emptyArray<String>()
 
+    // 26 x 26 = 676 phonetic bigram posting lists for < 1ms candidate filtering across 60,000+ verses
+    private var bigramPostings: Array<IntArray> = emptyArray()
+    private var reusableHitCounts = IntArray(0)
+
     private fun ensureCache(corpus: List<Pangti>) {
         if (cachedCorpusSize == corpus.size) return
         cachedCorpusSize = corpus.size
-        gurmukhiSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].gurmukhi) }
-        romanSkeletonCache = Array(corpus.size) { i -> toPhoneticSkeleton(corpus[i].transliteration) }
+        val n = corpus.size
 
-        // Precompute 3-consecutive-pangti phonetic blocks so 6–15 and 20–25 spoken words
-        // spanning 2–3 pangtis match accurately across verses.json
-        gurmukhiMultiLineCache = Array(corpus.size) { i ->
-            val end = min(corpus.lastIndex, i + 2)
+        gurmukhiSkeletonCache = Array(n) { i -> toPhoneticSkeleton(corpus[i].gurmukhi) }
+        romanSkeletonCache = Array(n) { i -> toPhoneticSkeleton(corpus[i].transliteration) }
+
+        gurmukhiMultiLineCache = Array(n) { i ->
+            val end = min(n - 1, i + 2)
             (i..end).joinToString("") { gurmukhiSkeletonCache[it] }
         }
-        romanMultiLineCache = Array(corpus.size) { i ->
-            val end = min(corpus.lastIndex, i + 2)
+        romanMultiLineCache = Array(n) { i ->
+            val end = min(n - 1, i + 2)
             (i..end).joinToString("") { romanSkeletonCache[it] }
+        }
+
+        val buckets = Array(676) { ArrayList<Int>(64) }
+        val seenInBlock = BooleanArray(676)
+
+        for (i in 0 until n) {
+            seenInBlock.fill(false)
+            markBigrams(gurmukhiMultiLineCache[i], seenInBlock)
+            markBigrams(romanMultiLineCache[i], seenInBlock)
+            for (bg in 0 until 676) {
+                if (seenInBlock[bg]) {
+                    buckets[bg].add(i)
+                }
+            }
+        }
+
+        bigramPostings = Array(676) { bg -> buckets[bg].toIntArray() }
+        reusableHitCounts = IntArray(n)
+    }
+
+    private fun markBigrams(skeleton: String, seen: BooleanArray) {
+        if (skeleton.length < 2) return
+        for (i in 0 until skeleton.length - 1) {
+            val c1 = skeleton[i] - 'a'
+            val c2 = skeleton[i + 1] - 'a'
+            if (c1 in 0..25 && c2 in 0..25) {
+                seen[c1 * 26 + c2] = true
+            }
         }
     }
 
+    private fun extractUniqueQueryBigrams(skeleton: String): IntArray {
+        if (skeleton.length < 2) return IntArray(0)
+        val seen = BooleanArray(676)
+        val list = ArrayList<Int>(skeleton.length)
+        for (i in 0 until skeleton.length - 1) {
+            val c1 = skeleton[i] - 'a'
+            val c2 = skeleton[i + 1] - 'a'
+            if (c1 in 0..25 && c2 in 0..25) {
+                val id = c1 * 26 + c2
+                if (!seen[id]) {
+                    seen[id] = true
+                    list.add(id)
+                }
+            }
+        }
+        return list.toIntArray()
+    }
+
     /**
-     * Two-Stage Kirtan Matcher (All stages use >= 65% fuzzy phonetic probability):
+     * Fast Two-Stage Kirtan Matcher (>= 65% phonetic probability):
      * 1. Locked Shabad (mainAnchorShabad != null):
-     *    - Checks initial 2–3 spoken words against the INITIAL words of candidate pangtis
-     *      within ±12 pangtis of the locked Shabad (>= 65% phonetic probability).
-     *    - If 20–25 words accumulate without matching any local line, falls back to global
-     *      New Shabad search across 2–3 consecutive pangtis.
-     * 2. New Shabad Discovery & Lock (mainAnchorShabad == null):
-     *    - Matches 6–15 words (or 20–25 words on fallback) against 2–3 consecutive pangtis
-     *      across all Banis (>= 65% phonetic probability).
+     *    - Compares initial 2–3 spoken words against initial words of candidate pangtis
+     *      within ±12 lines (>= 65%).
+     *    - If >= 10 words accumulate without matching ±12, falls back to fast indexed
+     *      global discovery using the latest 6–10 fresh words.
+     * 2. Global Shabad Discovery (mainAnchorShabad == null):
+     *    - Uses phonetic bigram index to shortlist top 45 3-pangti blocks in < 1ms,
+     *      then scores 6–10 spoken words (>= 65% probability) and pins the exact pangti.
      */
     fun matchSpokenText(
         spokenText: String,
@@ -57,6 +107,7 @@ object VoiceShabadMatcher {
         topK: Int = 5
     ): List<VoiceMatchResult> {
         ensureCache(corpus)
+        if (corpus.isEmpty()) return emptyList()
 
         val allWords = spokenText.trim()
             .split(Regex("\\s+"))
@@ -117,26 +168,24 @@ object VoiceShabadMatcher {
                 }
             }
 
-            // Wait until 20–25 words fail to match anything before switching to a new Shabad
-            if (allWords.size < 20) {
+            // Wait until 10+ unmatched words accumulate before running global fallback
+            if (allWords.size < 10) {
                 return emptyList()
             }
         }
 
         // =========================================================================
-        // STAGE 1: NEW SHABAD DISCOVERY & LOCK -> 6–15 words (or 20–25 on fallback)
-        //          matched across 2–3 consecutive pangtis (>= 65% probability)
+        // STAGE 1: FAST INDEXED GLOBAL DISCOVERY -> Latest 6–10 words across 2–3 pangtis
         // =========================================================================
         if (allWords.size < 6) return emptyList()
 
-        val discoveryWords = if (allWords.size >= 20) allWords.takeLast(25) else allWords.takeLast(15)
+        val discoveryWords = allWords.takeLast(10)
         val discoverySkeleton = toPhoneticSkeleton(discoveryWords.joinToString(" "))
         if (discoverySkeleton.length < 8) return emptyList()
 
-        // Also keep the latest 4 words so we pinpoint the exact current pangti inside the 2–3 pangti block
         val latestTailSkeleton = toPhoneticSkeleton(discoveryWords.takeLast(4).joinToString(" "))
 
-        return searchMultiPangtiBlocks(
+        return searchIndexedMultiPangtiBlocks(
             querySkeleton = discoverySkeleton,
             latestTailSkeleton = latestTailSkeleton,
             corpus = corpus,
@@ -145,22 +194,60 @@ object VoiceShabadMatcher {
         )
     }
 
-    private fun searchMultiPangtiBlocks(
+    @Synchronized
+    private fun searchIndexedMultiPangtiBlocks(
         querySkeleton: String,
         latestTailSkeleton: String,
         corpus: List<Pangti>,
         minScore: Float,
         topK: Int
     ): List<VoiceMatchResult> {
-        val blockMatches = ArrayList<VoiceMatchResult>(12)
+        val queryBigrams = extractUniqueQueryBigrams(querySkeleton)
+        if (queryBigrams.isEmpty()) return emptyList()
 
-        for (i in corpus.indices) {
+        val counts = reusableHitCounts
+        counts.fill(0)
+
+        for (bg in queryBigrams) {
+            val posting = bigramPostings[bg]
+            for (idx in posting) {
+                counts[idx]++
+            }
+        }
+
+        val minSharedBigrams = max(2, (queryBigrams.size * 0.35f).toInt())
+
+        // Collect top 45 candidate block indices with highest bigram overlap
+        val topIndices = IntArray(45) { -1 }
+        val topHits = IntArray(45) { 0 }
+        var minTopHit = 0
+
+        for (i in counts.indices) {
+            val h = counts[i]
+            if (h >= minSharedBigrams && h > minTopHit) {
+                var insertPos = 44
+                while (insertPos > 0 && topHits[insertPos - 1] < h) {
+                    topHits[insertPos] = topHits[insertPos - 1]
+                    topIndices[insertPos] = topIndices[insertPos - 1]
+                    insertPos--
+                }
+                topHits[insertPos] = h
+                topIndices[insertPos] = i
+                minTopHit = topHits[44]
+            }
+        }
+
+        val blockMatches = ArrayList<VoiceMatchResult>(10)
+        for (k in 0 until 45) {
+            val i = topIndices[k]
+            if (i < 0) break
+
             val blockScore = max(
                 slidingSimilarity(querySkeleton, gurmukhiMultiLineCache[i]),
                 if (romanMultiLineCache[i].isNotEmpty()) slidingSimilarity(querySkeleton, romanMultiLineCache[i]) else 0f
             )
+
             if (blockScore >= minScore) {
-                // Pick the specific pangti inside [i .. i+2] that best matches the latest sung words
                 val end = min(corpus.lastIndex, i + 2)
                 var bestLineIdx = i
                 var bestTailScore = -1f

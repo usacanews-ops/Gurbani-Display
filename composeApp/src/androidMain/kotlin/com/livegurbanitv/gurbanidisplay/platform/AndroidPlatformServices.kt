@@ -6,12 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTrack
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.provider.Settings
 import android.speech.RecognitionListener
@@ -36,23 +32,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import org.vosk.Model
-import org.vosk.Recognizer
-import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.lang.ref.WeakReference
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
-import java.net.URL
-import java.nio.ByteOrder
-import java.text.Normalizer
 import java.util.concurrent.CopyOnWriteArraySet
-import java.util.zip.ZipInputStream
 import kotlin.time.Duration.Companion.seconds
 
 object AndroidPlatformServices : PlatformCastBridge {
@@ -60,6 +45,7 @@ object AndroidPlatformServices : PlatformCastBridge {
     private var appContext: Context? = null
     private var activityRef: WeakReference<Activity>? = null
     private var micRequester: (() -> Unit)? = null
+    private var pendingStreamUrlAfterPerm: String? = null
 
     private var activePort: Int = 51430
 
@@ -84,20 +70,14 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val _kirtanState = MutableStateFlow(KirtanTrackingState.IDLE)
     override val kirtanState: StateFlow<KirtanTrackingState> = _kirtanState
 
-    private val _isStreamListening = MutableStateFlow(false)
-    override val isStreamListening: StateFlow<Boolean> = _isStreamListening
+    private val _isStreamPlaying = MutableStateFlow(false)
+    override val isStreamPlaying: StateFlow<Boolean> = _isStreamPlaying
 
-    private val _streamStatusMessage = MutableStateFlow("Enter Kirtan stream URL & tap Listen to URL")
+    private val _streamStatusMessage = MutableStateFlow("Enter Kirtan audio stream URL & tap Play & Listen")
     override val streamStatusMessage: StateFlow<String> = _streamStatusMessage
 
     private val _isStreamAudioMuted = MutableStateFlow(false)
     override val isStreamAudioMuted: StateFlow<Boolean> = _isStreamAudioMuted
-
-    private val _isOfflineVoiceModelReady = MutableStateFlow(false)
-    override val isOfflineVoiceModelReady: StateFlow<Boolean> = _isOfflineVoiceModelReady
-
-    private val _voiceModelDownloadProgress = MutableStateFlow(0f)
-    override val voiceModelDownloadProgress: StateFlow<Float> = _voiceModelDownloadProgress
 
     private var serverEngine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val sessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
@@ -105,13 +85,11 @@ object AndroidPlatformServices : PlatformCastBridge {
     private val serverScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var mediaPlayer: MediaPlayer? = null
     private var muteRestoreJob: Job? = null
     private var restartCycleJob: Job? = null
     private var acousticWatchdogJob: Job? = null
     private var keepListeningLoop = false
-
-    private var voskModel: Model? = null
-    private var streamDecoderJob: Job? = null
 
     private var isShabadLocked = false
     private var lastVocalActivityMs = 0L
@@ -126,81 +104,16 @@ object AndroidPlatformServices : PlatformCastBridge {
         appContext = activity.applicationContext
         activityRef = WeakReference(activity)
         micRequester = requestMic
-        checkOfflineModelInstalled()
     }
 
-    private fun checkOfflineModelInstalled() {
-        val ctx = appContext ?: return
-        val modelDir = File(ctx.filesDir, "vosk-gurbani-model")
-        _isOfflineVoiceModelReady.value = modelDir.exists() && (modelDir.listFiles()?.isNotEmpty() == true)
-    }
-
-    override fun downloadOfflineVoiceModel() {
-        val ctx = appContext ?: return
-        if (_voiceModelDownloadProgress.value > 0f) return
-
-        serverScope.launch(Dispatchers.IO) {
-            try {
-                _streamStatusMessage.value = "Downloading stream decoder model (42 MB)..."
-                _voiceModelDownloadProgress.value = 0.05f
-
-                val modelUrl = URL("https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip")
-                val conn = (modelUrl.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 30000
-                    instanceFollowRedirects = true
-                }
-                val totalBytes = conn.contentLength.coerceAtLeast(42_000_000)
-                val zipFile = File(ctx.cacheDir, "vosk_model.zip")
-
-                BufferedInputStream(conn.inputStream).use { input ->
-                    FileOutputStream(zipFile).use { output ->
-                        val buf = ByteArray(16384)
-                        var downloaded = 0L
-                        var read: Int
-                        while (input.read(buf).also { read = it } != -1) {
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            _voiceModelDownloadProgress.value = (downloaded.toFloat() / totalBytes).coerceIn(0.05f, 0.85f)
-                        }
-                    }
-                }
-
-                _streamStatusMessage.value = "Unpacking stream decoder..."
-                val destDir = File(ctx.filesDir, "vosk-gurbani-model")
-                if (destDir.exists()) destDir.deleteRecursively()
-                destDir.mkdirs()
-
-                ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        val relPath = entry.name.substringAfter('/', "")
-                        if (relPath.isNotEmpty()) {
-                            val outFile = File(destDir, relPath)
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { zis.copyTo(it) }
-                            }
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
-                zipFile.delete()
-                _voiceModelDownloadProgress.value = 1.0f
-                _isOfflineVoiceModelReady.value = true
-                _streamStatusMessage.value = "Stream Decoder Ready! Tap LISTEN TO URL."
-            } catch (e: Exception) {
-                _voiceModelDownloadProgress.value = 0f
-                _streamStatusMessage.value = "Download failed: ${e.message}"
-            }
+    fun onMicPermissionGranted() {
+        val pendingUrl = pendingStreamUrlAfterPerm
+        if (!pendingUrl.isNullOrBlank()) {
+            pendingStreamUrlAfterPerm = null
+            startStreamUrlPlayAndListen(pendingUrl)
+        } else {
+            startVoiceListening()
         }
-    }
-
-    override fun toggleStreamAudioMute() {
-        _isStreamAudioMuted.value = !_isStreamAudioMuted.value
     }
 
     override fun saveLastStreamUrl(url: String) {
@@ -215,261 +128,79 @@ object AndroidPlatformServices : PlatformCastBridge {
             .getString("last_stream_url", "") ?: ""
     }
 
+    override fun toggleStreamAudioMute() {
+        val newMuted = !_isStreamAudioMuted.value
+        _isStreamAudioMuted.value = newMuted
+        // Keep a low audible level (0.28f) when "Low Vol" is active so the Punjabi recognizer still hears the stream clearly
+        val vol = if (newMuted) 0.28f else 1.0f
+        try {
+            mediaPlayer?.setVolume(vol, vol)
+        } catch (_: Exception) { }
+    }
+
     /**
-     * Connects to a live Internet Kirtan audio stream URL, decodes compressed frames via MediaExtractor + MediaCodec,
-     * resamples PCM to 16 kHz mono, transcribes via Vosk, and pushes only verified Gurbani words to VoiceShabadMatcher.
+     * Plays the Internet Kirtan audio stream on the app AND listens to it using
+     * Google's Punjabi (pa-IN) SpeechRecognizer, filtering strictly for Gurbani verses.
      */
-    override fun startStreamUrlListening(streamUrl: String) {
-        val ctx = appContext ?: return
-        val modelDir = File(ctx.filesDir, "vosk-gurbani-model")
-        if (!modelDir.exists() || modelDir.listFiles().isNullOrEmpty()) {
-            _streamStatusMessage.value = "Tap 'Download Stream Decoder Now' above first."
+    override fun startStreamUrlPlayAndListen(streamUrl: String) {
+        val act = activityRef?.get() ?: return
+        val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            pendingStreamUrlAfterPerm = streamUrl
+            micRequester?.invoke()
             return
         }
 
-        if (_isStreamListening.value) return
-        stopVoiceListening()
+        stopStreamUrlPlayAndListen()
+        _streamStatusMessage.value = "Buffering audio stream..."
 
-        _isStreamListening.value = true
-        wordsBuffer.clear()
-        _liveRecognizedSpeech.value = ""
-        _kirtanState.value = if (isShabadLocked)
-            KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
-        else
-            KirtanTrackingState.GLOBAL_DISCOVERY_LONG
-        _streamStatusMessage.value = "Connecting to stream URL..."
-
-        streamDecoderJob?.cancel()
-        streamDecoderJob = serverScope.launch(Dispatchers.IO) {
-            var extractor: MediaExtractor? = null
-            var codec: MediaCodec? = null
-            var recognizer: Recognizer? = null
-            var audioTrack: AudioTrack? = null
-
-            try {
-                if (voskModel == null) {
-                    voskModel = Model(modelDir.absolutePath)
-                }
-                recognizer = Recognizer(voskModel, 16000.0f)
-
-                extractor = MediaExtractor()
-                val headers = mapOf(
-                    "User-Agent" to "LiveGurbaniTV/1.0",
-                    "Icy-MetaData" to "0"
-                )
-                extractor.setDataSource(streamUrl, headers)
-
-                var audioTrackIndex = -1
-                var audioFormat: MediaFormat? = null
-                for (i in 0 until extractor.trackCount) {
-                    val fmt = extractor.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (mime.startsWith("audio/")) {
-                        audioTrackIndex = i
-                        audioFormat = fmt
-                        break
-                    }
-                }
-
-                if (audioTrackIndex < 0 || audioFormat == null) {
-                    _streamStatusMessage.value = "No audio track found at URL."
-                    _isStreamListening.value = false
-                    return@launch
-                }
-
-                extractor.selectTrack(audioTrackIndex)
-                val mime = audioFormat.getString(MediaFormat.KEY_MIME)!!
-                var sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE))
-                    audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
-                var channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT))
-                    audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-
-                codec = MediaCodec.createDecoderByType(mime)
-                codec.configure(audioFormat, null, null, 0)
-                codec.start()
-
-                fun createMonitorTrack(rate: Int, channels: Int): AudioTrack {
-                    val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-                    val bufSize = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(4096)
-                    return AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(rate)
-                                .setChannelMask(chMask)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(bufSize * 2)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
-                        .apply { play() }
+                )
+                setDataSource(streamUrl)
+                setOnPreparedListener { player ->
+                    val vol = if (_isStreamAudioMuted.value) 0.28f else 1.0f
+                    player.setVolume(vol, vol)
+                    player.start()
+                    _isStreamPlaying.value = true
+                    _streamStatusMessage.value = "Playing Stream • Listening for Gurbani (pa-IN)..."
+                    startVoiceListeningInternal(fromStream = true)
                 }
-
-                audioTrack = createMonitorTrack(sampleRate, channelCount)
-                _streamStatusMessage.value = "Listening Live ($sampleRate Hz) • Filtering Gurbani Only..."
-
-                val bufferInfo = MediaCodec.BufferInfo()
-                val jsonParser = Json { ignoreUnknownKeys = true }
-                val resampleAccumulator = ShortArray(4096)
-                var resampleCount = 0
-
-                while (isActive && _isStreamListening.value) {
-                    val inIndex = codec.dequeueInputBuffer(10000L)
-                    if (inIndex >= 0) {
-                        val inBuf = codec.getInputBuffer(inIndex)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                // Live stream temporarily stalled or ended; signal EOS and break
-                                codec.queueInputBuffer(inIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            } else {
-                                codec.queueInputBuffer(inIndex, 0, sampleSize, extractor.sampleTime, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-
-                    val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10000L)
-                    if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val newFmt = codec.outputFormat
-                        if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        }
-                        if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        }
-                        try {
-                            audioTrack?.stop()
-                            audioTrack?.release()
-                        } catch (_: Exception) { }
-                        audioTrack = createMonitorTrack(sampleRate, channelCount)
-                    } else if (outIndex >= 0) {
-                        val outBuf = codec.getOutputBuffer(outIndex)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-
-                            val pcmBytes = ByteArray(bufferInfo.size)
-                            outBuf.get(pcmBytes)
-
-                            // Optional live audio playback on phone speaker (respects Mute toggle)
-                            if (!_isStreamAudioMuted.value) {
-                                audioTrack?.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_NON_BLOCKING)
-                            }
-
-                            // Downmix stereo -> mono and resample to 16,000 Hz for Vosk
-                            val shortBuf = java.nio.ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val totalShorts = shortBuf.remaining()
-                            val frames = totalShorts / channelCount.coerceAtLeast(1)
-                            val step = sampleRate.toDouble() / 16000.0
-                            var pos = 0.0
-
-                            while (pos.toInt() < frames) {
-                                val frameIdx = pos.toInt()
-                                val sampleVal = if (channelCount >= 2) {
-                                    val l = shortBuf.get(frameIdx * channelCount).toInt()
-                                    val r = shortBuf.get(frameIdx * channelCount + 1).toInt()
-                                    ((l + r) / 2).toShort()
-                                } else {
-                                    shortBuf.get(frameIdx)
-                                }
-                                resampleAccumulator[resampleCount++] = sampleVal
-                                if (resampleCount >= 2048) {
-                                    val isFinal = recognizer.acceptWaveForm(resampleAccumulator, resampleCount)
-                                    resampleCount = 0
-                                    val rawJson = if (isFinal) recognizer.result else recognizer.partialResult
-                                    val key = if (isFinal) "text" else "partial"
-                                    val heardRaw = runCatching {
-                                        jsonParser.parseToJsonElement(rawJson).jsonObject[key]?.jsonPrimitive?.content
-                                    }.getOrNull().orEmpty().trim()
-
-                                    if (heardRaw.isNotEmpty()) {
-                                        val gurmukhiChunk = devanagariToGurmukhi(heardRaw)
-                                        val maxKeep = if (isShabadLocked) 3 else 15
-                                        if (isFinal) {
-                                            gurmukhiChunk.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
-                                                wordsBuffer.addLast(w)
-                                                while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
-                                            }
-                                            _liveRecognizedSpeech.value = wordsBuffer.joinToString(" ")
-                                        } else {
-                                            val combined = (wordsBuffer.toList() + gurmukhiChunk)
-                                                .joinToString(" ")
-                                                .split(Regex("\\s+"))
-                                                .filter { it.isNotBlank() }
-                                                .takeLast(maxKeep)
-                                                .joinToString(" ")
-                                            _liveRecognizedSpeech.value = combined
-                                        }
-                                    }
-                                }
-                                pos += step
-                            }
-                        }
-                        codec.releaseOutputBuffer(outIndex, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            break
-                        }
-                    }
+                setOnErrorListener { _, what, extra ->
+                    _isStreamPlaying.value = false
+                    _streamStatusMessage.value = "Stream playback error ($what/$extra). Check URL."
+                    stopVoiceListening()
+                    true
                 }
-            } catch (e: Exception) {
-                _streamStatusMessage.value = "Stream error: ${e.message ?: "Check URL & Internet"}"
-            } finally {
-                try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) { }
-                try { codec?.stop(); codec?.release() } catch (_: Exception) { }
-                try { extractor?.release() } catch (_: Exception) { }
-                try { recognizer?.close() } catch (_: Exception) { }
-                _isStreamListening.value = false
-                if (_streamStatusMessage.value.startsWith("Listening")) {
-                    _streamStatusMessage.value = "Stream stopped"
+                setOnCompletionListener {
+                    _isStreamPlaying.value = false
+                    _streamStatusMessage.value = "Stream ended"
+                    stopVoiceListening()
                 }
+                prepareAsync()
             }
+            mediaPlayer = mp
+        } catch (e: Exception) {
+            _isStreamPlaying.value = false
+            _streamStatusMessage.value = "Invalid stream URL: ${e.message}"
         }
     }
 
-    override fun stopStreamUrlListening() {
-        _isStreamListening.value = false
-        streamDecoderJob?.cancel()
+    override fun stopStreamUrlPlayAndListen() {
+        _isStreamPlaying.value = false
+        try {
+            mediaPlayer?.stop()
+            mediaPlayer?.reset()
+            mediaPlayer?.release()
+        } catch (_: Exception) { }
+        mediaPlayer = null
         _streamStatusMessage.value = "Stream stopped"
-    }
-
-    private fun devanagariToGurmukhi(input: String): String {
-        val cleaned = input
-            .replace("\u0916\u093C", "\u0A59")
-            .replace("\u0917\u093C", "\u0A5A")
-            .replace("\u091C\u093C", "\u0A5B")
-            .replace("\u0921\u093C", "\u0A5C")
-            .replace("\u0922\u093C", "\u0A5C")
-            .replace("\u092B\u093C", "\u0A5E")
-
-        val sb = StringBuilder(cleaned.length)
-        for (ch in cleaned) {
-            val mapped = when (ch) {
-                '\u0905' -> '\u0A05'; '\u0906' -> '\u0A06'; '\u0907' -> '\u0A07'; '\u0908' -> '\u0A08'
-                '\u0909' -> '\u0A09'; '\u090A' -> '\u0A0A'; '\u090F' -> '\u0A0F'; '\u0910' -> '\u0A10'
-                '\u0913' -> '\u0A13'; '\u0914' -> '\u0A14'; '\u0915' -> '\u0A15'; '\u0916' -> '\u0A16'
-                '\u0917' -> '\u0A17'; '\u0918' -> '\u0A18'; '\u0919' -> '\u0A19'; '\u091A' -> '\u0A1A'
-                '\u091B' -> '\u0A1B'; '\u091C' -> '\u0A1C'; '\u091D' -> '\u0A1D'; '\u091E' -> '\u0A1E'
-                '\u091F' -> '\u0A1F'; '\u0920' -> '\u0A20'; '\u0921' -> '\u0A21'; '\u0922' -> '\u0A22'
-                '\u0923' -> '\u0A23'; '\u0924' -> '\u0A24'; '\u0925' -> '\u0A25'; '\u0926' -> '\u0A26'
-                '\u0927' -> '\u0A27'; '\u0928' -> '\u0A28'; '\u092A' -> '\u0A2A'; '\u092B' -> '\u0A2B'
-                '\u092C' -> '\u0A2C'; '\u092D' -> '\u0A2D'; '\u092E' -> '\u0A2E'; '\u092F' -> '\u0A2F'
-                '\u0930' -> '\u0A30'; '\u0932', '\u0933' -> '\u0A32'; '\u0935' -> '\u0A35'
-                '\u0936', '\u0937' -> '\u0A36'; '\u0938' -> '\u0A38'; '\u0939' -> '\u0A39'
-                '\u093E' -> '\u0A3E'; '\u093F' -> '\u0A3F'; '\u0940' -> '\u0A40'; '\u0941' -> '\u0A41'
-                '\u0942' -> '\u0A42'; '\u0947' -> '\u0A47'; '\u0948' -> '\u0A48'; '\u094B' -> '\u0A4B'
-                '\u094C' -> '\u0A4C'; '\u0902' -> '\u0A02'; '\u0901' -> '\u0A70'; '\u094D' -> '\u0A4D'
-                else -> ch
-            }
-            sb.append(mapped)
-        }
-        return Normalizer.normalize(sb.toString(), Normalizer.Form.NFC)
+        stopVoiceListening()
     }
 
     override fun notifyMainShabadLocked(isLocked: Boolean) {
@@ -478,10 +209,11 @@ object AndroidPlatformServices : PlatformCastBridge {
             wordsBuffer.clear()
             _kirtanState.value = KirtanTrackingState.LOCKED_SHABAD_FAST_3_4
             _voiceStatusMessage.value = "Shabad Locked • Matching initial 2–3 words (≥65%)"
-            _streamStatusMessage.value = "Shabad Locked • Tracking initial 2–3 words (≥65%)"
+            if (_isStreamPlaying.value) {
+                _streamStatusMessage.value = "Playing Stream • Shabad Locked (2–3 words ≥65%)"
+            }
         } else {
-            _kirtanState.value = if (_isListening.value || _isStreamListening.value)
-                KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
+            _kirtanState.value = if (_isListening.value) KirtanTrackingState.GLOBAL_DISCOVERY_LONG else KirtanTrackingState.IDLE
         }
     }
 
@@ -491,14 +223,19 @@ object AndroidPlatformServices : PlatformCastBridge {
         _liveRecognizedSpeech.value = ""
         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
         _voiceStatusMessage.value = "New Shabad Mode • Listening for 6–8+ words (≥65%)..."
-        _streamStatusMessage.value = "New Shabad Mode • Listening for 6–8+ words (≥65%)..."
-    }
-
-    fun onMicPermissionGranted() {
-        startVoiceListening()
+        if (_isStreamPlaying.value) {
+            _streamStatusMessage.value = "Playing Stream • Searching all Banis (6–8+ words)..."
+        }
     }
 
     override fun startVoiceListening() {
+        if (_isStreamPlaying.value) {
+            stopStreamUrlPlayAndListen()
+        }
+        startVoiceListeningInternal(fromStream = false)
+    }
+
+    private fun startVoiceListeningInternal(fromStream: Boolean) {
         val act = activityRef?.get() ?: return
         val hasPerm = act.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
@@ -510,7 +247,6 @@ object AndroidPlatformServices : PlatformCastBridge {
             return
         }
 
-        stopStreamUrlListening()
         keepListeningLoop = true
         _isListening.value = true
         wordsBuffer.clear()
@@ -531,13 +267,17 @@ object AndroidPlatformServices : PlatformCastBridge {
                 speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act).apply {
                     setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {
-                            _voiceStatusMessage.value = when (_kirtanState.value) {
+                            val msg = when (_kirtanState.value) {
                                 KirtanTrackingState.LOCKED_SHABAD_FAST_3_4 ->
                                     "Shabad Locked • Tracking initial 2–3 words (≥65%)..."
                                 KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE ->
                                     "Music playing • Ready for initial 2–3 words of next line..."
                                 else ->
-                                    "Listening for 6–8+ words (≥65% match) across all Banis..."
+                                    "Listening for 6–8+ words (≥65% Gurbani match)..."
+                            }
+                            _voiceStatusMessage.value = msg
+                            if (fromStream || _isStreamPlaying.value) {
+                                _streamStatusMessage.value = "Playing Stream • $msg"
                             }
                         }
 
@@ -646,6 +386,9 @@ object AndroidPlatformServices : PlatformCastBridge {
                         _liveRecognizedSpeech.value = ""
                         _kirtanState.value = KirtanTrackingState.GLOBAL_DISCOVERY_LONG
                         _voiceStatusMessage.value = "Shabad ended • Listening for 6–8+ words of next Shabad..."
+                        if (_isStreamPlaying.value) {
+                            _streamStatusMessage.value = "Playing Stream • Searching for next Shabad..."
+                        }
                     } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
                         lineBufferClearedForInterlude = true
                         wordsBuffer.clear()

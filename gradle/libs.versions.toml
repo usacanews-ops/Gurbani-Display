@@ -6,7 +6,6 @@ androidx-activityCompose = "1.9.3"
 ktor = "3.0.1"
 kotlinx-serialization = "1.7.3"
 kotlinx-coroutines = "1.9.0"
-pdfbox-android = "2.0.27.0"
 vosk-android = "0.3.47"
 
 [libraries]
@@ -18,7 +17,6 @@ ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
 ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
-pdfbox-android = { module = "com.tom-roush:pdfbox-android", version.ref = "pdfbox-android" }
 vosk-android = { module = "com.alphacephei:vosk-android", version.ref = "vosk-android" }
 
 [plugins]

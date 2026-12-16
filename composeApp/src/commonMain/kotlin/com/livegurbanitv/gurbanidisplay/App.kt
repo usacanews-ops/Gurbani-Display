@@ -10,10 +10,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.livegurbanitv.gurbanidisplay.model.BroadcastPayload
-import com.livegurbanitv.gurbanidisplay.model.PdfIndexedLine
 import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.network.providePlatformCastBridge
-import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.ui.*
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +21,6 @@ import kotlinx.coroutines.withContext
 @Composable
 fun App() {
     val searchEngine = remember { GurbaniSearchEngine() }
-    val pdfAiEngine = remember { OfflinePdfAiEngine() }
     val castBridge = remember { providePlatformCastBridge() }
 
     val isServerRunning by castBridge.isServerRunning.collectAsState()
@@ -45,11 +42,6 @@ fun App() {
                 if (bundledJson.isNotBlank()) {
                     searchEngine.loadFromVersesJson(bundledJson)
                 }
-            }
-
-            val savedPdf = castBridge.loadPersistedPdfCache()
-            if (savedPdf.isNotBlank()) {
-                pdfAiEngine.restoreFromStorage(savedPdf)
             }
         }
     }
@@ -103,12 +95,6 @@ fun App() {
                     NavigationBarItem(
                         selected = activeTab == 3,
                         onClick = { activeTab = 3 },
-                        icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = "PDF AI", modifier = Modifier.size(26.dp)) },
-                        label = { Text("PDF AI", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
-                    )
-                    NavigationBarItem(
-                        selected = activeTab == 4,
-                        onClick = { activeTab = 4 },
                         icon = { Icon(Icons.Default.Settings, contentDescription = "Settings", modifier = Modifier.size(26.dp)) },
                         label = { Text("Sync & TV", fontSize = 13.sp, fontWeight = FontWeight.Bold) }
                     )
@@ -119,28 +105,13 @@ fun App() {
                 when (activeTab) {
                     0 -> VoiceListenScreen(
                         searchEngine = searchEngine,
-                        pdfAiEngine = pdfAiEngine,
                         activeShabad = activeShabad,
                         currentLineId = selectedLineId,
                         castBridge = castBridge,
                         onShabadGuessed = { pangti, autoProject ->
-                            if (pangti.id >= 800000L) {
-                                val (pdfShabad, mainId) = pdfAiEngine.buildShabadAroundPdfLine(
-                                    PdfIndexedLine(
-                                        docTitle = pangti.source,
-                                        pageNumber = pangti.ang,
-                                        text = pangti.gurmukhi,
-                                        pronunciation = pangti.transliteration,
-                                        meaning = pangti.englishTranslation
-                                    )
-                                )
-                                activeShabad = pdfShabad
-                                selectedLineId = mainId
-                            } else {
-                                activeShabad = searchEngine.getShabadWindowAroundVerse(pangti.id)
-                                    ?: searchEngine.getShabadById(pangti.shabadId)
-                                selectedLineId = pangti.id
-                            }
+                            activeShabad = searchEngine.getShabadWindowAroundVerse(pangti.id)
+                                ?: searchEngine.getShabadById(pangti.shabadId)
+                            selectedLineId = pangti.id
 
                             val orderedMeanings = selectedMeaningLanguages
                                 .take(3)
@@ -177,17 +148,7 @@ fun App() {
                         selectedMeaningLanguages = selectedMeaningLanguages,
                         castBridge = castBridge
                     )
-                    3 -> PdfAiScreen(
-                        pdfAiEngine = pdfAiEngine,
-                        castBridge = castBridge,
-                        onSelectPdfLine = { pdfLine ->
-                            val (pdfShabad, mainLineId) = pdfAiEngine.buildShabadAroundPdfLine(pdfLine)
-                            activeShabad = pdfShabad
-                            selectedLineId = mainLineId
-                            activeTab = 2
-                        }
-                    )
-                    4 -> SettingsScreen(
+                    3 -> SettingsScreen(
                         searchEngine = searchEngine,
                         selectedLanguages = selectedMeaningLanguages,
                         onLanguagesChanged = { updated ->

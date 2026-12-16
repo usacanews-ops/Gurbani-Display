@@ -743,8 +743,8 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (!best.isNullOrBlank()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                // Strictly keep 3 words when locked so initial 2–3 words of new lines match instantaneously
-                                val maxKeep = if (isShabadLocked) 3 else 12
+                                // Keep 6 words when locked so rolling 2–3 tail + end-of-line words are preserved mid-stream
+                                val maxKeep = if (isShabadLocked) 6 else 12
                                 val combined = (wordsBuffer.toList() + best)
                                     .joinToString(" ")
                                     .split(Regex("\\s+"))
@@ -766,7 +766,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                             if (best.isNotEmpty()) {
                                 lastVocalActivityMs = System.currentTimeMillis()
                                 lastMusicActivityMs = lastVocalActivityMs
-                                val maxKeep = if (isShabadLocked) 3 else 12
+                                val maxKeep = if (isShabadLocked) 6 else 12
                                 best.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { w ->
                                     wordsBuffer.addLast(w)
                                     while (wordsBuffer.size > maxKeep) wordsBuffer.removeFirst()
@@ -775,7 +775,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                             }
 
                             if (keepListeningLoop) {
-                                scheduleNextSilentCycle(150L)
+                                scheduleNextSilentCycle(50L)
                             } else {
                                 _isListening.value = false
                             }
@@ -788,7 +788,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                                 return
                             }
                             if (keepListeningLoop) {
-                                scheduleNextSilentCycle(350L)
+                                scheduleNextSilentCycle(200L)
                             } else {
                                 _isListening.value = false
                             }
@@ -824,7 +824,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                         if (_isStreamPlaying.value) {
                             _streamStatusMessage.value = "Direct Stream • Searching for next Shabad..."
                         }
-                    } else if (vocalGapMs >= 1600L && musicGapMs < 1600L && !lineBufferClearedForInterlude) {
+                    } else if (vocalGapMs >= 1400L && musicGapMs < 1400L && !lineBufferClearedForInterlude) {
                         lineBufferClearedForInterlude = true
                         wordsBuffer.clear()
                         _kirtanState.value = KirtanTrackingState.MUSIC_INTERLUDE_NEXT_LINE
@@ -851,8 +851,8 @@ object AndroidPlatformServices : PlatformCastBridge {
     }
 
     private fun buildPunjabiIntent(): Intent {
-        val completeSilenceMs = if (isShabadLocked) 1400L else 4800L
-        val possibleSilenceMs = if (isShabadLocked) 950L else 3600L
+        val completeSilenceMs = if (isShabadLocked) 900L else 4500L
+        val possibleSilenceMs = if (isShabadLocked) 650L else 3200L
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)

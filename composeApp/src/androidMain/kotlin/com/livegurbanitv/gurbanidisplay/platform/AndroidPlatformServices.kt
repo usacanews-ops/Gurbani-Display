@@ -245,13 +245,13 @@ object AndroidPlatformServices : PlatformCastBridge {
 
     /**
      * Raw TCP / TLS Socket Shoutcast & Icecast client (VLC-style).
-     * Unlike HttpURLConnection, this natively accepts "ICY 200 OK" headers,
-     * follows HTTP 301/302 redirects, strips header lines up to \r\n\r\n,
-     * and yields the pure audio stream (audio/mpeg or audio/aacp).
+     * Accepts "ICY 200 OK" headers, follows HTTP 301/302 redirects,
+     * auto-unwraps .pls / .m3u playlists, strips headers up to \r\n\r\n,
+     * and yields the pure audio stream (audio/mpeg, audio/aac, or audio/ogg).
      */
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
     private fun openShoutcastRawStream(rawUrl: String): Triple<Closeable, InputStream, ContentType> {
-        var currentUrl = rawUrl
+        var currentUrl = rawUrl.trim().replace(" ", "%20")
         var redirects = 0
 
         val trustAllCerts = arrayOf<TrustManager>(object : X509TrustManager {
@@ -263,7 +263,7 @@ object AndroidPlatformServices : PlatformCastBridge {
             init(null, trustAllCerts, SecureRandom())
         }
 
-        while (redirects < 5) {
+        while (redirects < 6) {
             val uri = URI(currentUrl)
             val isHttps = uri.scheme.equals("https", ignoreCase = true)
             val host = uri.host ?: throw IllegalArgumentException("Invalid host in URL")
@@ -309,7 +309,7 @@ object AndroidPlatformServices : PlatformCastBridge {
                 val loc = locLine?.substringAfter(":")?.trim()
                 socket.close()
                 if (loc.isNullOrEmpty()) throw IllegalStateException("Redirect without Location")
-                currentUrl = URI(currentUrl).resolve(loc).toString()
+                currentUrl = URI(currentUrl).resolve(loc).toString().replace(" ", "%20")
                 redirects++
                 continue
             }
@@ -321,6 +321,31 @@ object AndroidPlatformServices : PlatformCastBridge {
 
             val ctLine = headerLines.firstOrNull { it.startsWith("Content-Type:", ignoreCase = true) }
                 ?.substringAfter(":")?.trim().orEmpty()
+
+            // Auto-unwrap .pls or .m3u playlist responses (e.g., File1=http://live.sgpc.net:4835/;)
+            if (ctLine.contains("scpls", ignoreCase = true) ||
+                ctLine.contains("mpegurl", ignoreCase = true) ||
+                currentUrl.endsWith(".pls", ignoreCase = true) ||
+                currentUrl.endsWith(".m3u", ignoreCase = true)
+            ) {
+                val playlistText = bufferedIn.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                socket.close()
+                val extractedUrl = playlistText.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull {
+                        it.startsWith("File1=", ignoreCase = true) ||
+                            it.startsWith("http://", ignoreCase = true) ||
+                            it.startsWith("https://", ignoreCase = true)
+                    }
+                    ?.substringAfter("File1=", missingDelimiterValue = "")
+                    ?.ifBlank { null }
+                    ?: playlistText.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http", ignoreCase = true) }
+                    ?: throw IllegalStateException("No stream URL found inside playlist")
+                currentUrl = extractedUrl.trim().replace(" ", "%20")
+                redirects++
+                continue
+            }
+
             val contentType = when {
                 ctLine.contains("aac", ignoreCase = true) -> ContentType.parse("audio/aac")
                 ctLine.contains("ogg", ignoreCase = true) -> ContentType.Audio.OGG
@@ -710,7 +735,6 @@ object AndroidPlatformServices : PlatformCastBridge {
                             get("/ping") {
                                 call.respondText("OK - Live Gurbani TV Active on $freePort", ContentType.Text.Plain)
                             }
-                            // Raw Shoutcast/Icecast/HTTPS socket relay for Android MediaPlayer
                             get("/stream-proxy") {
                                 val upstream = activeUpstreamStreamUrl
                                 if (upstream.isBlank()) {

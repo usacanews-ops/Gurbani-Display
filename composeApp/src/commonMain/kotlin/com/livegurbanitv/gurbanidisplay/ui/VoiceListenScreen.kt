@@ -7,10 +7,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,23 +22,33 @@ import com.livegurbanitv.gurbanidisplay.model.Pangti
 import com.livegurbanitv.gurbanidisplay.model.Shabad
 import com.livegurbanitv.gurbanidisplay.network.KirtanTrackingState
 import com.livegurbanitv.gurbanidisplay.network.PlatformCastBridge
-import com.livegurbanitv.gurbanidisplay.pdf.OfflinePdfAiEngine
 import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 
 @Composable
 fun VoiceListenScreen(
     searchEngine: GurbaniSearchEngine,
-    pdfAiEngine: OfflinePdfAiEngine,
     activeShabad: Shabad?,
     currentLineId: Long?,
     castBridge: PlatformCastBridge,
     onShabadGuessed: (Pangti, autoProject: Boolean) -> Unit
 ) {
-    val isListening by castBridge.isListening.collectAsState()
+    val isMicListening by castBridge.isListening.collectAsState()
+    val isStreamListening by castBridge.isStreamListening.collectAsState()
     val spokenText by castBridge.liveRecognizedSpeech.collectAsState()
-    val statusMsg by castBridge.voiceStatusMessage.collectAsState()
+    val micStatusMsg by castBridge.voiceStatusMessage.collectAsState()
+    val streamStatusMsg by castBridge.streamStatusMessage.collectAsState()
+    val isStreamMuted by castBridge.isStreamAudioMuted.collectAsState()
+    val isModelReady by castBridge.isOfflineVoiceModelReady.collectAsState()
+    val downloadProgress by castBridge.voiceModelDownloadProgress.collectAsState()
     val kirtanState by castBridge.kirtanState.collectAsState()
+
+    var inputMode by remember { mutableStateOf(0) } // 0 = Stage Mic, 1 = Internet Stream URL
+    var streamUrl by remember {
+        mutableStateOf(
+            castBridge.loadLastStreamUrl().ifBlank { "https://live.sgpc.net:8443/;nocache=1" }
+        )
+    }
 
     var autoProjectEnabled by remember { mutableStateOf(true) }
     var lastAutoProjectedId by remember { mutableStateOf<Long?>(null) }
@@ -60,18 +69,17 @@ fun VoiceListenScreen(
     val effectiveShabad = if (isAnchorLocked) activeShabad else null
     val effectiveAnchorId = if (isAnchorLocked) (mainAnchorLineId ?: currentLineId) else null
 
+    // Strict Gurbani-only filter: only lines matching verses.json >= 65% pass through
     val guesses = remember(spokenText, effectiveShabad, effectiveAnchorId, currentLineId) {
         VoiceShabadMatcher.matchSpokenText(
             spokenText = spokenText,
             corpus = searchEngine.getAllPangtis(),
-            pdfLines = pdfAiEngine.getAllIndexedLines(),
             mainAnchorShabad = effectiveShabad,
             mainAnchorLineId = effectiveAnchorId,
             activeDisplayedLineId = currentLineId
         )
     }
 
-    // Strict >= 65% threshold for both New Shabad (6–8 -> 15 words) and Same Shabad Next Pangti (initial 2–3 words)
     LaunchedEffect(guesses, autoProjectEnabled) {
         val top = guesses.firstOrNull()
         if (autoProjectEnabled && top != null && top.confidence >= 0.65f && top.pangti.id != lastAutoProjectedId) {
@@ -89,63 +97,207 @@ fun VoiceListenScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(
-            text = if (isAnchorLocked)
-                "Shabad Locked • Initial 2–3 Words (≥65%)"
-            else
-                "New Shabad Search ($currentWordCount Words • ≥65%)",
-            style = MaterialTheme.typography.titleLarge,
-            color = NavyDeep
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
+        // Mode Switcher: Stage Microphone vs Internet Audio Stream URL
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = inputMode == 0,
                 onClick = {
-                    if (isListening) castBridge.stopVoiceListening()
-                    else castBridge.startVoiceListening()
+                    if (isStreamListening) castBridge.stopStreamUrlListening()
+                    inputMode = 0
                 },
-                modifier = Modifier
-                    .weight(1.4f)
-                    .height(74.dp),
-                shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isListening) Color(0xFFDC2626) else EmeraldLive
-                )
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                icon = { Icon(Icons.Default.Mic, contentDescription = null) }
             ) {
-                Icon(
-                    imageVector = if (isListening) Icons.Default.Stop else Icons.Default.Mic,
-                    contentDescription = "Voice Search",
-                    modifier = Modifier.size(32.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = if (isListening) "STOP" else "LISTEN TO KIRTAN",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Text("Stage Mic", fontSize = 15.sp, fontWeight = FontWeight.Bold)
             }
+            SegmentedButton(
+                selected = inputMode == 1,
+                onClick = {
+                    if (isMicListening) castBridge.stopVoiceListening()
+                    inputMode = 1
+                },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                icon = { Icon(Icons.Default.Radio, contentDescription = null) }
+            ) {
+                Text("Internet Stream URL", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            }
+        }
 
-            if (isAnchorLocked) {
-                OutlinedButton(
+        if (inputMode == 0) {
+            // MODE 0: STAGE MICROPHONE
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
                     onClick = {
-                        isAnchorLocked = false
-                        mainAnchorLineId = null
-                        lastAutoProjectedId = null
-                        castBridge.forceNewShabadSearch()
+                        if (isMicListening) castBridge.stopVoiceListening()
+                        else castBridge.startVoiceListening()
                     },
                     modifier = Modifier
-                        .weight(0.85f)
-                        .height(74.dp),
-                    shape = RoundedCornerShape(18.dp)
+                        .weight(1.4f)
+                        .height(68.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isMicListening) Color(0xFFDC2626) else EmeraldLive
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (isMicListening) Icons.Default.Stop else Icons.Default.Mic,
+                        contentDescription = "Mic",
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (isMicListening) "STOP MIC" else "LISTEN TO STAGE MIC",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (isAnchorLocked) {
+                    OutlinedButton(
+                        onClick = {
+                            isAnchorLocked = false
+                            mainAnchorLineId = null
+                            lastAutoProjectedId = null
+                            castBridge.forceNewShabadSearch()
+                        },
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .height(68.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Default.RestartAlt, contentDescription = "New Shabad")
+                            Text("New Shabad", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        } else {
+            // MODE 1: INTERNET AUDIO STREAM URL (Gurbani-Only Filter)
+            if (!isModelReady) {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3CD))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "One-Time Setup: Download Stream Decoder Engine (42 MB)",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = NavyDeep
+                        )
+                        if (downloadProgress > 0f && downloadProgress < 1f) {
+                            LinearProgressIndicator(progress = { downloadProgress }, modifier = Modifier.fillMaxWidth())
+                        }
+                        Button(
+                            onClick = { castBridge.downloadOfflineVoiceModel() },
+                            enabled = downloadProgress == 0f,
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (downloadProgress > 0f) "Downloading ${(downloadProgress * 100).toInt()}%..." else "Download Stream Decoder Now",
+                                fontSize = 15.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = streamUrl,
+                onValueChange = {
+                    streamUrl = it
+                    castBridge.saveLastStreamUrl(it)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Live Kirtan Audio Stream URL (MP3 / AAC / HTTP)") },
+                placeholder = { Text("https://live.sgpc.net:8443/;nocache=1") },
+                trailingIcon = {
+                    if (streamUrl.isNotEmpty()) {
+                        IconButton(onClick = { streamUrl = "" }) {
+                            Icon(Icons.Default.Clear, contentDescription = "Clear URL")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        if (isStreamListening) {
+                            castBridge.stopStreamUrlListening()
+                        } else if (streamUrl.isNotBlank()) {
+                            castBridge.saveLastStreamUrl(streamUrl.trim())
+                            castBridge.startStreamUrlListening(streamUrl.trim())
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(62.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isStreamListening) Color(0xFFDC2626) else EmeraldLive
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (isStreamListening) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = "Stream",
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (isStreamListening) "STOP STREAM" else "LISTEN TO URL",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { castBridge.toggleStreamAudioMute() },
+                    modifier = Modifier
+                        .weight(0.75f)
+                        .height(62.dp),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.RestartAlt, contentDescription = "New Shabad")
-                        Text("New Shabad", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Icon(
+                            imageVector = if (isStreamMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Mute"
+                        )
+                        Text(if (isStreamMuted) "Muted" else "Sound On", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (isAnchorLocked) {
+                    OutlinedButton(
+                        onClick = {
+                            isAnchorLocked = false
+                            mainAnchorLineId = null
+                            lastAutoProjectedId = null
+                            castBridge.forceNewShabadSearch()
+                        },
+                        modifier = Modifier
+                            .weight(0.75f)
+                            .height(62.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Default.RestartAlt, contentDescription = "Reset")
+                            Text("Reset", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -158,18 +310,15 @@ fun VoiceListenScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Show on Big TV", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
+                    Text("Auto-Show Gurbani Only on Big TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = if (isAnchorLocked)
-                            "Matching initial 2–3 words (≥65%) within ±12 pangtis"
-                        else
-                            "Matching 6–8 words (expands to 15 if needed) at ≥65%",
-                        fontSize = 14.sp
+                        text = "Ignores Katha/talk • Projects only verified Shabads (≥65%)",
+                        fontSize = 13.sp
                     )
                 }
                 Switch(
@@ -188,17 +337,17 @@ fun VoiceListenScreen(
                     Icon(Icons.Default.GraphicEq, contentDescription = null, tint = Color(0xFF4ADE80))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = statusMsg,
+                        text = if (inputMode == 1) streamStatusMsg else micStatusMsg,
                         color = Color(0xFF4ADE80),
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = if (spokenText.isBlank()) "Waiting for Raagi vocals..." else "\"$spokenText\"",
+                    text = if (spokenText.isBlank()) "Waiting for Kirtan vocals..." else "\"$spokenText\"",
                     color = Color.White,
-                    fontSize = 21.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
@@ -206,12 +355,12 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Listening for initial 2–3 words of next pangti (≥65% match)..."
-                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed for 6–8 word check)..."
-                else "Expanding search up to 15 words for ≥65% match..."
+                if (isAnchorLocked) "Tracking ±12 pangtis (initial 2–3 words ≥65% Gurbani match)..."
+                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed • Non-Gurbani ignored)..."
+                else "Checking Gurbani match across all Banis (≥65% required)..."
             else
-                "Matched Pangtis (≥65%):",
-            fontSize = 16.sp,
+                "Verified Gurbani Matches (≥65%):",
+            fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
         )
@@ -250,7 +399,7 @@ fun VoiceListenScreen(
                                 color = if (match.isLocalWindowMatch) EmeraldLive else SaffronPrimary
                             )
                             Text(
-                                text = "$pct% Match",
+                                text = "$pct% Gurbani",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = EmeraldLive

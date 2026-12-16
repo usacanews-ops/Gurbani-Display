@@ -16,18 +16,16 @@ interface PlatformCastBridge {
     val serverUrl: StateFlow<String>
     val connectedScreensCount: StateFlow<Int>
 
-    // Microphone Kirtan Listener State
+    // Microphone & Stream Kirtan Listener State
     val isListening: StateFlow<Boolean>
     val liveRecognizedSpeech: StateFlow<String>
     val voiceStatusMessage: StateFlow<String>
     val kirtanState: StateFlow<KirtanTrackingState>
 
-    // Internet Audio Stream URL State
-    val isStreamListening: StateFlow<Boolean>
+    // Internet Audio Stream Player State
+    val isStreamPlaying: StateFlow<Boolean>
     val streamStatusMessage: StateFlow<String>
     val isStreamAudioMuted: StateFlow<Boolean>
-    val isOfflineVoiceModelReady: StateFlow<Boolean>
-    val voiceModelDownloadProgress: StateFlow<Float>
 
     fun getGurmukhiFontFamily(): FontFamily = FontFamily.SansSerif
 
@@ -40,16 +38,15 @@ interface PlatformCastBridge {
     fun broadcastPangti(payload: BroadcastPayload)
     fun openWifiDirectOrCastSettings()
 
-    // Microphone Controls
+    // Stage Microphone Controls
     fun startVoiceListening()
     fun stopVoiceListening()
     fun notifyMainShabadLocked(isLocked: Boolean) {}
     fun forceNewShabadSearch() {}
 
-    // Internet Audio Stream URL Controls
-    fun downloadOfflineVoiceModel() {}
-    fun startStreamUrlListening(streamUrl: String) {}
-    fun stopStreamUrlListening() {}
+    // Internet Audio Stream URL Controls (Plays stream + Listens via pa-IN Recognizer)
+    fun startStreamUrlPlayAndListen(streamUrl: String) {}
+    fun stopStreamUrlPlayAndListen() {}
     fun toggleStreamAudioMute() {}
     fun saveLastStreamUrl(url: String) {}
     fun loadLastStreamUrl(): String = ""

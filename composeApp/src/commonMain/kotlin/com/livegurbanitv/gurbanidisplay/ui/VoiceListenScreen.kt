@@ -27,10 +27,7 @@ import com.livegurbanitv.gurbanidisplay.search.GurbaniSearchEngine
 import com.livegurbanitv.gurbanidisplay.search.VoiceMatchResult
 import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.TimeSource
 
 private data class StreamPreset(val name: String, val url: String)
 
@@ -68,27 +65,27 @@ fun VoiceListenScreen(
     var isAnchorLocked by remember { mutableStateOf(false) }
     var mainAnchorLineId by remember { mutableStateOf<Long?>(null) }
 
-    // Anti-flicker hold mark (1.5 seconds minimum readability hold per line)
-    var lastProjectionMark by remember { mutableStateOf(TimeSource.Monotonic.markNow()) }
-    var holdReleaseTick by remember { mutableStateOf(0) }
+    // Confirmation Queue: keeps next probable pangti queued until confirmed
+    var queuedCandidateId by remember { mutableStateOf<Long?>(null) }
+    var queuedHits by remember { mutableStateOf(0) }
 
     var globalGuesses by remember { mutableStateOf<List<VoiceMatchResult>>(emptyList()) }
-    var lastLocalMatchMark by remember { mutableStateOf(TimeSource.Monotonic.markNow()) }
-    var unmatchedPhraseBuffer by remember { mutableStateOf("") }
 
     val currentWordCount = remember(spokenText) {
         spokenText.trim().split(Regex("\\s+")).count { it.isNotBlank() }
     }
 
+    // Silence detection in AndroidPlatformServices flips state back to GLOBAL_DISCOVERY_LONG
     LaunchedEffect(kirtanState) {
         if (kirtanState == KirtanTrackingState.GLOBAL_DISCOVERY_LONG) {
             isAnchorLocked = false
             mainAnchorLineId = null
-            unmatchedPhraseBuffer = ""
+            queuedCandidateId = null
+            queuedHits = 0
         }
     }
 
-    // 1. INSTANT ADAPTIVE LOCAL MATCH (< 0.05 ms) when Shabad is locked
+    // 1. INSTANT ±12 PANGTI CHECK (< 0.05 ms) when Shabad is locked
     val localGuesses = remember(spokenText, isAnchorLocked, activeShabad, mainAnchorLineId, currentLineId) {
         if (isAnchorLocked && activeShabad != null) {
             VoiceShabadMatcher.matchLocalWindowFast(
@@ -102,77 +99,48 @@ fun VoiceListenScreen(
         }
     }
 
-    // 2. BACKGROUND GLOBAL DISCOVERY (initial lock OR silent rare-new-Shabad check after 12s)
+    // 2. FAST INDEXED GLOBAL LOCK (< 2 ms on background thread) on 5–6+ words when unlocked
     LaunchedEffect(spokenText, isAnchorLocked) {
-        if (spokenText.isBlank()) {
+        if (isAnchorLocked) return@LaunchedEffect
+        if (spokenText.isBlank() || currentWordCount < 5) {
             globalGuesses = emptyList()
-            unmatchedPhraseBuffer = ""
             return@LaunchedEffect
         }
-
-        if (!isAnchorLocked) {
-            if (currentWordCount >= 6) {
-                val found = withContext(Dispatchers.Default) {
-                    VoiceShabadMatcher.matchGlobalShabad(
-                        spokenText = spokenText,
-                        corpus = searchEngine.getAllPangtis(),
-                        minScore = 0.65f
-                    )
-                }
-                globalGuesses = found
-            } else {
-                globalGuesses = emptyList()
-            }
-        } else {
-            val merged = (unmatchedPhraseBuffer.split(Regex("\\s+")) + spokenText.split(Regex("\\s+")))
-                .filter { it.isNotBlank() }
-                .takeLast(12)
-            unmatchedPhraseBuffer = merged.joinToString(" ")
-
-            if (lastLocalMatchMark.elapsedNow().inWholeSeconds >= 12 && merged.size >= 8) {
-                val rareNewMatch = withContext(Dispatchers.Default) {
-                    VoiceShabadMatcher.matchGlobalShabad(
-                        spokenText = unmatchedPhraseBuffer,
-                        corpus = searchEngine.getAllPangtis(),
-                        minScore = 0.68f
-                    )
-                }
-                val topNew = rareNewMatch.firstOrNull()
-                if (topNew != null && topNew.pangti.shabadId != activeShabad?.shabadId) {
-                    unmatchedPhraseBuffer = ""
-                    lastLocalMatchMark = TimeSource.Monotonic.markNow()
-                    lastProjectionMark = TimeSource.Monotonic.markNow()
-                    globalGuesses = rareNewMatch
-                    isAnchorLocked = true
-                    mainAnchorLineId = topNew.pangti.id
-                    lastAutoProjectedId = topNew.pangti.id
-                    castBridge.notifyPangtiMatched()
-                    castBridge.notifyMainShabadLocked(true)
-                    onShabadGuessed(topNew.pangti, autoProjectEnabled)
-                }
-            }
+        val found = withContext(Dispatchers.Default) {
+            VoiceShabadMatcher.matchGlobalShabad(
+                spokenText = spokenText,
+                corpus = searchEngine.getAllPangtis(),
+                minScore = 0.65f
+            )
         }
+        globalGuesses = found
     }
 
     val guesses = if (isAnchorLocked) localGuesses else globalGuesses
 
-    // Project matched pangti with a 1.5s readability hold so screen never flickers on repeated words
-    LaunchedEffect(guesses, autoProjectEnabled, holdReleaseTick) {
-        val top = guesses.firstOrNull()
-        if (autoProjectEnabled && top != null && top.confidence >= 0.65f && top.pangti.id != lastAutoProjectedId) {
-            val elapsed = lastProjectionMark.elapsedNow()
-            val minHold = 1500.milliseconds
-            if (isAnchorLocked && elapsed < minHold) {
-                delay(minHold - elapsed)
-                holdReleaseTick++
-                return@LaunchedEffect
-            }
+    // Confirmation Queue Gate:
+    // - Shows immediately if >= 0.65f AND >= 2–3 words matched cleanly
+    // - Otherwise holds the probable pangti in queue until hit a 2nd time
+    LaunchedEffect(guesses, spokenText, autoProjectEnabled) {
+        val top = guesses.firstOrNull() ?: return@LaunchedEffect
+        if (!autoProjectEnabled || top.pangti.id == lastAutoProjectedId) return@LaunchedEffect
 
+        val isHighConfidence = top.confidence >= 0.65f &&
+            ((!isAnchorLocked && top.matchedWords >= 3) || (isAnchorLocked && top.matchedWords >= 2))
+
+        if (top.pangti.id == queuedCandidateId) {
+            queuedHits++
+        } else {
+            queuedCandidateId = top.pangti.id
+            queuedHits = 1
+        }
+
+        val confirmedToShow = isHighConfidence || (queuedHits >= 2 && top.confidence >= 0.60f)
+        if (confirmedToShow) {
             lastAutoProjectedId = top.pangti.id
-            lastProjectionMark = TimeSource.Monotonic.markNow()
-            lastLocalMatchMark = TimeSource.Monotonic.markNow()
-            unmatchedPhraseBuffer = ""
             mainAnchorLineId = top.pangti.id
+            queuedCandidateId = null
+            queuedHits = 0
             castBridge.notifyPangtiMatched()
             if (!isAnchorLocked || !top.isLocalWindowMatch) {
                 isAnchorLocked = true
@@ -250,7 +218,8 @@ fun VoiceListenScreen(
                             isAnchorLocked = false
                             mainAnchorLineId = null
                             lastAutoProjectedId = null
-                            unmatchedPhraseBuffer = ""
+                            queuedCandidateId = null
+                            queuedHits = 0
                             castBridge.forceNewShabadSearch()
                         },
                         modifier = Modifier
@@ -359,7 +328,8 @@ fun VoiceListenScreen(
                             isAnchorLocked = false
                             mainAnchorLineId = null
                             lastAutoProjectedId = null
-                            unmatchedPhraseBuffer = ""
+                            queuedCandidateId = null
+                            queuedHits = 0
                             castBridge.forceNewShabadSearch()
                         },
                         modifier = Modifier
@@ -390,7 +360,7 @@ fun VoiceListenScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-Show Gurbani on Screen & TV", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NavyDeep)
                     Text(
-                        text = "Adaptive 2–3 word opening match (±12 pangtis ≥65%) with 1.5s readability hold",
+                        text = "5–6 words lock • ±12 lines (2–3 words, ≥65%) • Silence resets Shabad",
                         fontSize = 12.sp
                     )
                 }
@@ -428,11 +398,12 @@ fun VoiceListenScreen(
 
         Text(
             text = if (guesses.isEmpty())
-                if (isAnchorLocked) "Locked Shabad • Tracking 2–3 initial words (±12 ≥65%)..."
-                else if (currentWordCount < 6) "Listening (${6 - currentWordCount} more words needed to lock Shabad)..."
-                else "Matching Shabad across Banis (≥65% probability)..."
+                if (isAnchorLocked) "Locked Shabad • Listening for 2–3 opening words in ±12 lines..."
+                else if (currentWordCount < 5) "Listening (${5 - currentWordCount} more words needed to lock Shabad)..."
+                else "Searching Gurbani (≥65% match)..."
             else
-                "Verified Gurbani Matches (≥65%):",
+                if (queuedCandidateId != null) "Queued / Probable Matches (confirming before display):"
+                else "Confirmed Gurbani Matches:",
             fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
             color = NavyDeep
@@ -444,21 +415,22 @@ fun VoiceListenScreen(
         ) {
             items(guesses, key = { it.pangti.id }) { match ->
                 val pct = (match.confidence * 100).toInt()
+                val isQueued = match.pangti.id == queuedCandidateId && match.pangti.id != lastAutoProjectedId
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
                             isAnchorLocked = true
                             mainAnchorLineId = match.pangti.id
-                            lastProjectionMark = TimeSource.Monotonic.markNow()
-                            lastLocalMatchMark = TimeSource.Monotonic.markNow()
-                            unmatchedPhraseBuffer = ""
+                            lastAutoProjectedId = match.pangti.id
+                            queuedCandidateId = null
+                            queuedHits = 0
                             castBridge.notifyPangtiMatched()
                             castBridge.notifyMainShabadLocked(true)
                             onShabadGuessed(match.pangti, false)
                         },
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(2.dp, EmeraldLive),
+                    border = BorderStroke(2.dp, if (isQueued) SaffronPrimary else EmeraldLive),
                     colors = CardDefaults.cardColors(containerColor = CardWhite)
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -467,19 +439,20 @@ fun VoiceListenScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (match.isLocalWindowMatch)
-                                    "SAME SHABAD (±12) • Ang ${match.pangti.ang}"
-                                else
-                                    "${match.pangti.source} • Ang ${match.pangti.ang}",
+                                text = when {
+                                    isQueued -> "QUEUED • ${match.matchedWords}w • Ang ${match.pangti.ang}"
+                                    match.isLocalWindowMatch -> "SAME SHABAD (±12) • ${match.matchedWords}w • Ang ${match.pangti.ang}"
+                                    else -> "${match.pangti.source} • Ang ${match.pangti.ang}"
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (match.isLocalWindowMatch) EmeraldLive else SaffronPrimary
+                                color = if (isQueued) SaffronPrimary else EmeraldLive
                             )
                             Text(
-                                text = "$pct% Gurbani",
+                                text = "$pct%",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = EmeraldLive
+                                color = if (isQueued) SaffronPrimary else EmeraldLive
                             )
                         }
                         Spacer(Modifier.height(6.dp))

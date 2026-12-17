@@ -140,10 +140,9 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * Ordered opening-word match with 1-word Google ASR typo/skip tolerance.
-     * - Clean word match: >= 0.65f
-     * - "Almost there" word: 0.45f..0.64f counts ONLY if the next word matches >= 0.65f.
-     * Returns (confirmedWordCount, averageScore).
+     * Ordered opening-word match with 1-word skip tolerance.
+     * Only words that ACTUALLY score >= 0.65f count toward `matched`.
+     * Skipped or weak words are never inflated into fake matches.
      */
     private fun scoreOpeningWithSkipTolerance(
         spokenWordSkels: List<String>,
@@ -155,7 +154,6 @@ object VoiceShabadMatcher {
         var totalScore = 0f
         var candIdx = 0
         var skippedOne = false
-        var lastWasAlmost = false
 
         for (sIdx in spokenWordSkels.indices) {
             val sw = spokenWordSkels[sIdx]
@@ -165,36 +163,24 @@ object VoiceShabadMatcher {
             if (directSim >= 0.65f) {
                 matched++
                 totalScore += directSim
-                if (lastWasAlmost) {
-                    // Previous garbled word was confirmed by this next matching word
-                    matched++
-                    totalScore += 0.65f
-                    lastWasAlmost = false
-                }
                 candIdx++
                 continue
             }
 
-            // Allow at most 1 garbled/dropped word if the next candidate word hits cleanly
+            // Allow skipping 1 garbled/dropped word in the opening,
+            // but DO NOT count the skipped word as a match.
             if (!skippedOne && candIdx + 1 <= candidateWordSkels.lastIndex) {
                 val nextSim = wordSimilarity(sw, candidateWordSkels[candIdx + 1])
                 if (nextSim >= 0.65f) {
                     skippedOne = true
-                    lastWasAlmost = false
-                    matched += 2 // This clean word rescues the 1 skipped word before it
-                    totalScore += nextSim + 0.60f
+                    matched++
+                    totalScore += nextSim
                     candIdx += 2
                     continue
                 }
             }
 
-            // Mark "almost there" (0.45..0.64) — only counted if next word matches cleanly
-            if (directSim >= 0.45f && !lastWasAlmost) {
-                lastWasAlmost = true
-                candIdx++
-            } else {
-                break
-            }
+            break
         }
 
         val avgScore = if (matched > 0) totalScore / matched else 0f
@@ -239,7 +225,7 @@ object VoiceShabadMatcher {
     /**
      * FAST LOCKED-SHABAD MATCH (< 0.05 ms):
      * Checks 2–3 spoken words against the FIRST words of ±12 pangtis.
-     * Requires >= 2 matched words (with 1-word typo/skip tolerance) AND >= 0.60f score.
+     * Requires >= 2 real matched words AND >= 0.65f score.
      */
     fun matchLocalWindowFast(
         spokenText: String,
@@ -295,7 +281,7 @@ object VoiceShabadMatcher {
             )
 
             val finalScore = max(bestWordScore, prefixScore)
-            if (finalScore >= 0.60f) {
+            if (finalScore >= 0.65f) {
                 val forwardBoost = if (i == anchorIdx + 1) 0.03f else if (i == anchorIdx + 2) 0.015f else 0f
                 results.add(
                     VoiceMatchResult(
@@ -315,7 +301,7 @@ object VoiceShabadMatcher {
 
     /**
      * FAST GLOBAL SHABAD LOCK (< 2 ms via bigram index):
-     * Initially matches 5–6 words across all Banis. Locks when >= 60–70% (default 0.65f)
+     * Initially matches 5–6 words across all Banis. Locks when >= 0.65f
      * and at least 3 spoken words match in the 3-pangti block.
      */
     @Synchronized

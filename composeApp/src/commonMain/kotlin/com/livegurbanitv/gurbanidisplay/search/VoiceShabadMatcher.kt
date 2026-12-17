@@ -142,7 +142,6 @@ object VoiceShabadMatcher {
     /**
      * Ordered opening-word match with 1-word skip tolerance.
      * Only words that ACTUALLY score >= 0.65f count toward `matched`.
-     * Skipped or weak words are never inflated into fake matches.
      */
     private fun scoreOpeningWithSkipTolerance(
         spokenWordSkels: List<String>,
@@ -167,8 +166,6 @@ object VoiceShabadMatcher {
                 continue
             }
 
-            // Allow skipping 1 garbled/dropped word in the opening,
-            // but DO NOT count the skipped word as a match.
             if (!skippedOne && candIdx + 1 <= candidateWordSkels.lastIndex) {
                 val nextSim = wordSimilarity(sw, candidateWordSkels[candIdx + 1])
                 if (nextSim >= 0.65f) {
@@ -187,15 +184,20 @@ object VoiceShabadMatcher {
         return matched to avgScore
     }
 
-    private fun countBlockWordMatches(
-        spokenWordSkels: List<String>,
+    /**
+     * Counts DISTINCT spoken words matched in a 3-pangti block.
+     * Returns (totalDistinctMatches, distinctiveLongWordMatches) where long >= 3 consonants.
+     */
+    private fun countDistinctBlockWordMatches(
+        uniqueSpokenWordSkels: List<String>,
         startIdx: Int,
         endIdx: Int,
         wordSkelsCache: Array<Array<String>>,
         minWordScore: Float = 0.65f
-    ): Int {
+    ): Pair<Int, Int> {
         var matched = 0
-        for (sw in spokenWordSkels) {
+        var longMatched = 0
+        for (sw in uniqueSpokenWordSkels) {
             if (sw.isEmpty()) continue
             var found = false
             for (i in startIdx..endIdx) {
@@ -208,9 +210,12 @@ object VoiceShabadMatcher {
                 }
                 if (found) break
             }
-            if (found) matched++
+            if (found) {
+                matched++
+                if (sw.length >= 3) longMatched++
+            }
         }
-        return matched
+        return matched to longMatched
     }
 
     private fun wordSimilarity(spoken: String, candidate: String): Float {
@@ -247,7 +252,6 @@ object VoiceShabadMatcher {
         val windowStart = max(0, anchorIdx - 12)
         val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
 
-        // Check both latest 3 words and latest 2 words (catches new line even without pause)
         val tail3Skels = allWords.takeLast(3).map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
         val tail2Skels = allWords.takeLast(2).map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
         if (tail2Skels.size < 2) return emptyList()
@@ -273,7 +277,6 @@ object VoiceShabadMatcher {
 
             val bestWordScore = max(max(gScore3, rScore3), max(gScore2, rScore2))
 
-            // Cross-check prefix skeleton similarity for stability
             val tailSkel = if (tail3Skels.size >= 3) tail3Skels.joinToString("") else tail2Skels.joinToString("")
             val prefixScore = max(
                 prefixAlignedSimilarity(tailSkel, lockedOpenGurmukhi4[i]),
@@ -300,15 +303,18 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * FAST GLOBAL SHABAD LOCK (< 2 ms via bigram index):
-     * Initially matches 5–6 words across all Banis. Locks when >= 0.65f
-     * and at least 3 spoken words match in the 3-pangti block.
+     * STRICT GLOBAL SHABAD LOCK (< 2 ms via bigram index):
+     * Prevents random locks caused by common 1–2 letter words (ਮੈ, ਨਾ, ਰਹੇ, ਬਿਨ, ਹਰਿ).
+     * Requires:
+     * - >= 4 distinct matched words (OR >= 3 if >= 2 are distinctive >= 3 consonant words)
+     * - >= 55% of unique spoken words present in the 3-pangti block
+     * - >= minScore (default 0.70f) phonetic sequence similarity
      */
     @Synchronized
     fun matchGlobalShabad(
         spokenText: String,
         corpus: List<Pangti>,
-        minScore: Float = 0.65f,
+        minScore: Float = 0.70f,
         topK: Int = 5
     ): List<VoiceMatchResult> {
         ensureCache(corpus)
@@ -322,8 +328,9 @@ object VoiceShabadMatcher {
 
         val discoveryWords = allWords.takeLast(8)
         val discoveryWordSkels = discoveryWords.map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
+        val uniqueDiscoverySkels = discoveryWordSkels.distinct()
         val querySkeleton = discoveryWordSkels.joinToString("")
-        if (discoveryWordSkels.size < 3 || querySkeleton.length < 7) return emptyList()
+        if (uniqueDiscoverySkels.size < 4 || querySkeleton.length < 8) return emptyList()
 
         val latestTailSkeleton = toPhoneticSkeleton(discoveryWords.takeLast(3).joinToString(" "))
         val queryBigrams = extractUniqueQueryBigrams(querySkeleton)
@@ -336,7 +343,7 @@ object VoiceShabadMatcher {
             for (idx in posting) counts[idx]++
         }
 
-        val minSharedBigrams = max(2, (queryBigrams.size * 0.35f).toInt())
+        val minSharedBigrams = max(3, (queryBigrams.size * 0.40f).toInt())
         val topIndices = IntArray(40) { -1 }
         val topHits = IntArray(40) { 0 }
         var minTopHit = 0
@@ -362,10 +369,18 @@ object VoiceShabadMatcher {
             if (i < 0) break
 
             val end = min(corpus.lastIndex, i + 2)
-            val gWordMatches = countBlockWordMatches(discoveryWordSkels, i, end, gurmukhiWordSkelsCache)
-            val rWordMatches = countBlockWordMatches(discoveryWordSkels, i, end, romanWordSkelsCache)
-            val maxWordMatches = max(gWordMatches, rWordMatches)
-            if (maxWordMatches < 3) continue
+            val (gMatched, gLong) = countDistinctBlockWordMatches(uniqueDiscoverySkels, i, end, gurmukhiWordSkelsCache)
+            val (rMatched, rLong) = countDistinctBlockWordMatches(uniqueDiscoverySkels, i, end, romanWordSkelsCache)
+
+            val bestMatched = max(gMatched, rMatched)
+            val bestLong = if (gMatched >= rMatched) gLong else rLong
+
+            // Word quality gate: block random matches made purely of short common words
+            val passesWordQuality = bestMatched >= 4 || (bestMatched >= 3 && bestLong >= 2)
+            if (!passesWordQuality) continue
+
+            val wordOverlapRatio = bestMatched.toFloat() / uniqueDiscoverySkels.size.toFloat()
+            if (wordOverlapRatio < 0.55f) continue
 
             val blockScore = max(
                 slidingSimilarity(querySkeleton, gurmukhiMultiLineCache[i]),
@@ -385,11 +400,13 @@ object VoiceShabadMatcher {
                         bestLineIdx = j
                     }
                 }
+                // Blend sequence similarity with word overlap ratio for cleaner ranking
+                val blendedScore = (blockScore * 0.7f + wordOverlapRatio * 0.3f).coerceAtMost(1.0f)
                 blockMatches.add(
                     VoiceMatchResult(
                         pangti = corpus[bestLineIdx],
-                        confidence = blockScore,
-                        matchedWords = maxWordMatches,
+                        confidence = blendedScore,
+                        matchedWords = bestMatched,
                         isLocalWindowMatch = false
                     )
                 )

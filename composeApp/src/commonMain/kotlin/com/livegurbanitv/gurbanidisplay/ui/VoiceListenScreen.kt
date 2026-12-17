@@ -28,6 +28,8 @@ import com.livegurbanitv.gurbanidisplay.search.VoiceMatchResult
 import com.livegurbanitv.gurbanidisplay.search.VoiceShabadMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.time.TimeSource
 
 private data class StreamPreset(val name: String, val url: String)
 
@@ -65,9 +67,10 @@ fun VoiceListenScreen(
     var isAnchorLocked by remember { mutableStateOf(false) }
     var mainAnchorLineId by remember { mutableStateOf<Long?>(null) }
 
-    // Confirmation Queue: keeps next probable pangti queued until confirmed
+    // Confirmation Queue & anti-flicker hold timer
     var queuedCandidateId by remember { mutableStateOf<Long?>(null) }
     var queuedHits by remember { mutableStateOf(0) }
+    var lastProjectionMark by remember { mutableStateOf(TimeSource.Monotonic.markNow()) }
 
     var globalGuesses by remember { mutableStateOf<List<VoiceMatchResult>>(emptyList()) }
 
@@ -118,15 +121,15 @@ fun VoiceListenScreen(
 
     val guesses = if (isAnchorLocked) localGuesses else globalGuesses
 
-    // Confirmation Queue Gate:
-    // - Shows immediately if >= 0.65f AND >= 2–3 words matched cleanly
-    // - Otherwise holds the probable pangti in queue until hit a 2nd time
+    // Confirmation Queue + 1.5s Anti-Flicker Hold + Distant Jump Guard
     LaunchedEffect(guesses, spokenText, autoProjectEnabled) {
         val top = guesses.firstOrNull() ?: return@LaunchedEffect
         if (!autoProjectEnabled || top.pangti.id == lastAutoProjectedId) return@LaunchedEffect
 
-        val isHighConfidence = top.confidence >= 0.65f &&
-            ((!isAnchorLocked && top.matchedWords >= 3) || (isAnchorLocked && top.matchedWords >= 2))
+        // Keep current pangti on TV for at least 1.5s to prevent flickering
+        if (isAnchorLocked && lastProjectionMark.elapsedNow().inWholeMilliseconds < 1500L) {
+            return@LaunchedEffect
+        }
 
         if (top.pangti.id == queuedCandidateId) {
             queuedHits++
@@ -135,10 +138,25 @@ fun VoiceListenScreen(
             queuedHits = 1
         }
 
-        val confirmedToShow = isHighConfidence || (queuedHits >= 2 && top.confidence >= 0.60f)
+        // Check if this is a distant jump (> 2 lines away) inside the locked Shabad
+        val isDistantJump = if (isAnchorLocked && activeShabad != null) {
+            val curIdx = activeShabad.lines.indexOfFirst { it.id == (mainAnchorLineId ?: currentLineId) }
+            val topIdx = activeShabad.lines.indexOfFirst { it.id == top.pangti.id }
+            curIdx != -1 && topIdx != -1 && abs(topIdx - curIdx) > 2
+        } else {
+            false
+        }
+
+        val confirmedToShow = when {
+            !isAnchorLocked -> top.confidence >= 0.65f && top.matchedWords >= 3
+            isDistantJump -> top.confidence >= 0.68f && top.matchedWords >= 2 && queuedHits >= 2
+            else -> top.confidence >= 0.65f && top.matchedWords >= 2
+        }
+
         if (confirmedToShow) {
             lastAutoProjectedId = top.pangti.id
             mainAnchorLineId = top.pangti.id
+            lastProjectionMark = TimeSource.Monotonic.markNow()
             queuedCandidateId = null
             queuedHits = 0
             castBridge.notifyPangtiMatched()
@@ -423,6 +441,7 @@ fun VoiceListenScreen(
                             isAnchorLocked = true
                             mainAnchorLineId = match.pangti.id
                             lastAutoProjectedId = match.pangti.id
+                            lastProjectionMark = TimeSource.Monotonic.markNow()
                             queuedCandidateId = null
                             queuedHits = 0
                             castBridge.notifyPangtiMatched()

@@ -8,6 +8,7 @@ import kotlin.math.min
 data class VoiceMatchResult(
     val pangti: Pangti,
     val confidence: Float,
+    val matchedWords: Int = 0,
     val isLocalWindowMatch: Boolean = false
 )
 
@@ -24,18 +25,13 @@ object VoiceShabadMatcher {
     private var bigramPostings: Array<IntArray> = emptyArray()
     private var reusableHitCounts = IntArray(0)
 
-    // Pre-cached opening & ending phonetic skeletons for the locked Shabad
+    // Pre-cached opening words for the locked Shabad (zero allocation during singing)
     private var cachedLockedShabadId: Int = -1
     private var cachedLockedLineCount: Int = -1
     private var lockedOpenGurmukhiWords: Array<Array<String>> = emptyArray()
     private var lockedOpenRomanWords: Array<Array<String>> = emptyArray()
-    private var lockedOpenGurmukhi2: Array<String> = emptyArray()
-    private var lockedOpenRoman2: Array<String> = emptyArray()
-    private var lockedOpenGurmukhi3: Array<String> = emptyArray()
-    private var lockedOpenRoman3: Array<String> = emptyArray()
-    private var lockedEndGurmukhi2: Array<String> = emptyArray()
-    private var lockedEndRoman2: Array<String> = emptyArray()
-    private var lockedIsRahao: BooleanArray = BooleanArray(0)
+    private var lockedOpenGurmukhi4: Array<String> = emptyArray()
+    private var lockedOpenRoman4: Array<String> = emptyArray()
 
     private fun ensureCache(corpus: List<Pangti>) {
         if (cachedCorpusSize == corpus.size) return
@@ -58,6 +54,7 @@ object VoiceShabadMatcher {
                 .toTypedArray()
         }
 
+        // 2-to-3 pangti rolling block so 5–6 words spanning a line break still lock cleanly
         gurmukhiMultiLineCache = Array(n) { i ->
             val end = min(n - 1, i + 2)
             (i..end).joinToString("") { gurmukhiSkeletonCache[it] }
@@ -69,7 +66,6 @@ object VoiceShabadMatcher {
 
         val buckets = Array(676) { ArrayList<Int>(64) }
         val seenInBlock = BooleanArray(676)
-
         for (i in 0 until n) {
             seenInBlock.fill(false)
             markBigrams(gurmukhiMultiLineCache[i], seenInBlock)
@@ -78,7 +74,6 @@ object VoiceShabadMatcher {
                 if (seenInBlock[bg]) buckets[bg].add(i)
             }
         }
-
         bigramPostings = Array(676) { bg -> buckets[bg].toIntArray() }
         reusableHitCounts = IntArray(n)
     }
@@ -91,42 +86,20 @@ object VoiceShabadMatcher {
 
         lockedOpenGurmukhiWords = Array(m) { i ->
             cleanGurbaniWords(shabad.lines[i].gurmukhi)
-                .take(4)
+                .take(5)
                 .map { toPhoneticSkeleton(it) }
                 .filter { it.isNotEmpty() }
                 .toTypedArray()
         }
         lockedOpenRomanWords = Array(m) { i ->
             cleanGurbaniWords(shabad.lines[i].transliteration)
-                .take(4)
+                .take(5)
                 .map { toPhoneticSkeleton(it) }
                 .filter { it.isNotEmpty() }
                 .toTypedArray()
         }
-        lockedOpenGurmukhi2 = Array(m) { i ->
-            lockedOpenGurmukhiWords[i].take(2).joinToString("")
-        }
-        lockedOpenRoman2 = Array(m) { i ->
-            lockedOpenRomanWords[i].take(2).joinToString("")
-        }
-        lockedOpenGurmukhi3 = Array(m) { i ->
-            lockedOpenGurmukhiWords[i].take(4).joinToString("")
-        }
-        lockedOpenRoman3 = Array(m) { i ->
-            lockedOpenRomanWords[i].take(4).joinToString("")
-        }
-        lockedEndGurmukhi2 = Array(m) { i ->
-            val words = cleanGurbaniWords(shabad.lines[i].gurmukhi)
-            toPhoneticSkeleton(words.takeLast(2).joinToString(" "))
-        }
-        lockedEndRoman2 = Array(m) { i ->
-            val words = cleanGurbaniWords(shabad.lines[i].transliteration)
-            toPhoneticSkeleton(words.takeLast(2).joinToString(" "))
-        }
-        lockedIsRahao = BooleanArray(m) { i ->
-            shabad.lines[i].gurmukhi.contains("ਰਹਾਉ") ||
-                shabad.lines[i].transliteration.contains("rahao", ignoreCase = true)
-        }
+        lockedOpenGurmukhi4 = Array(m) { i -> lockedOpenGurmukhiWords[i].take(4).joinToString("") }
+        lockedOpenRoman4 = Array(m) { i -> lockedOpenRomanWords[i].take(4).joinToString("") }
     }
 
     private fun cleanGurbaniWords(text: String): List<String> {
@@ -144,9 +117,7 @@ object VoiceShabadMatcher {
         for (i in 0 until skeleton.length - 1) {
             val c1 = skeleton[i] - 'a'
             val c2 = skeleton[i + 1] - 'a'
-            if (c1 in 0..25 && c2 in 0..25) {
-                seen[c1 * 26 + c2] = true
-            }
+            if (c1 in 0..25 && c2 in 0..25) seen[c1 * 26 + c2] = true
         }
     }
 
@@ -169,45 +140,67 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * Checks how many spoken word skeletons match candidate opening words in order.
-     * Returns (matchedCount, thirdWordMatched).
+     * Ordered opening-word match with 1-word Google ASR typo/skip tolerance.
+     * - Clean word match: >= 0.65f
+     * - "Almost there" word: 0.45f..0.64f counts ONLY if the next word matches >= 0.65f.
+     * Returns (confirmedWordCount, averageScore).
      */
-    private fun countOrderedOpeningWordMatches(
+    private fun scoreOpeningWithSkipTolerance(
         spokenWordSkels: List<String>,
-        candidateWordSkels: Array<String>,
-        minWordScore: Float = 0.65f
-    ): Pair<Int, Boolean> {
-        if (spokenWordSkels.isEmpty() || candidateWordSkels.isEmpty()) return 0 to false
+        candidateWordSkels: Array<String>
+    ): Pair<Int, Float> {
+        if (spokenWordSkels.isEmpty() || candidateWordSkels.isEmpty()) return 0 to 0f
+
         var matched = 0
+        var totalScore = 0f
         var candIdx = 0
-        var thirdMatched = false
+        var skippedOne = false
+        var lastWasAlmost = false
 
         for (sIdx in spokenWordSkels.indices) {
             val sw = spokenWordSkels[sIdx]
-            if (sw.isEmpty()) continue
-            var foundAt = -1
-            val searchEnd = min(candidateWordSkels.lastIndex, candIdx + 1)
-            for (j in candIdx..searchEnd) {
-                val cw = candidateWordSkels[j]
-                val sim = wordSimilarity(sw, cw)
-                if (sim >= minWordScore) {
-                    foundAt = j
-                    break
+            if (sw.isEmpty() || candIdx > candidateWordSkels.lastIndex) break
+
+            val directSim = wordSimilarity(sw, candidateWordSkels[candIdx])
+            if (directSim >= 0.65f) {
+                matched++
+                totalScore += directSim
+                if (lastWasAlmost) {
+                    // Previous garbled word was confirmed by this next matching word
+                    matched++
+                    totalScore += 0.65f
+                    lastWasAlmost = false
+                }
+                candIdx++
+                continue
+            }
+
+            // Allow at most 1 garbled/dropped word if the next candidate word hits cleanly
+            if (!skippedOne && candIdx + 1 <= candidateWordSkels.lastIndex) {
+                val nextSim = wordSimilarity(sw, candidateWordSkels[candIdx + 1])
+                if (nextSim >= 0.65f) {
+                    skippedOne = true
+                    lastWasAlmost = false
+                    matched += 2 // This clean word rescues the 1 skipped word before it
+                    totalScore += nextSim + 0.60f
+                    candIdx += 2
+                    continue
                 }
             }
-            if (foundAt != -1) {
-                matched++
-                if (sIdx == 2) thirdMatched = true
-                candIdx = foundAt + 1
+
+            // Mark "almost there" (0.45..0.64) — only counted if next word matches cleanly
+            if (directSim >= 0.45f && !lastWasAlmost) {
+                lastWasAlmost = true
+                candIdx++
+            } else {
+                break
             }
         }
-        return matched to thirdMatched
+
+        val avgScore = if (matched > 0) totalScore / matched else 0f
+        return matched to avgScore
     }
 
-    /**
-     * Counts how many distinct spoken words match words inside a candidate 3-pangti block
-     * (each word must score >= minWordScore).
-     */
     private fun countBlockWordMatches(
         spokenWordSkels: List<String>,
         startIdx: Int,
@@ -215,7 +208,6 @@ object VoiceShabadMatcher {
         wordSkelsCache: Array<Array<String>>,
         minWordScore: Float = 0.65f
     ): Int {
-        if (spokenWordSkels.isEmpty()) return 0
         var matched = 0
         for (sw in spokenWordSkels) {
             if (sw.isEmpty()) continue
@@ -238,7 +230,6 @@ object VoiceShabadMatcher {
     private fun wordSimilarity(spoken: String, candidate: String): Float {
         if (spoken.isEmpty() || candidate.isEmpty()) return 0f
         if (spoken == candidate) return 1f
-        // For very short 1–2 consonant words, require exact equality to avoid false hits
         if (spoken.length <= 2 || candidate.length <= 2) {
             return if (spoken == candidate) 1f else 0f
         }
@@ -246,13 +237,9 @@ object VoiceShabadMatcher {
     }
 
     /**
-     * Adaptive Locked-Shabad Pangti Matcher (< 0.05 ms):
-     * 1. Never triggers on 1 word.
-     * 2. Requires at least 2 individually matched opening words (>= 0.65 each).
-     * 3. If 2+ pangtis in ±12 share similar opening 2 words (anaphora), requires 3 matched words
-     *    including the 3rd distinguishing word.
-     * 4. Rolling latest 2–3 spoken words + previous-line ending check for mid-stream transitions.
-     * 5. Directional (N+1, N+2) & Rahao priority.
+     * FAST LOCKED-SHABAD MATCH (< 0.05 ms):
+     * Checks 2–3 spoken words against the FIRST words of ±12 pangtis.
+     * Requires >= 2 matched words (with 1-word typo/skip tolerance) AND >= 0.60f score.
      */
     fun matchLocalWindowFast(
         spokenText: String,
@@ -268,157 +255,74 @@ object VoiceShabadMatcher {
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
 
-        // Require at least 2 spoken words
         if (allWords.size < 2) return emptyList()
 
         val anchorIdx = mainAnchorShabad.lines.indexOfFirst { it.id == mainAnchorLineId }.coerceAtLeast(0)
-        val activeIdx = mainAnchorShabad.lines.indexOfFirst { it.id == activeDisplayedLineId }
         val windowStart = max(0, anchorIdx - 12)
         val windowEnd = min(mainAnchorShabad.lines.lastIndex, anchorIdx + 12)
 
-        val tail2Words = allWords.takeLast(2)
-        val tail3Words = allWords.takeLast(3)
-        val tail2WordSkels = tail2Words.map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
-        val tail3WordSkels = tail3Words.map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
-        val tail2Skel = tail2WordSkels.joinToString("")
-        val tail3Skel = tail3WordSkels.joinToString("")
+        // Check both latest 3 words and latest 2 words (catches new line even without pause)
+        val tail3Skels = allWords.takeLast(3).map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
+        val tail2Skels = allWords.takeLast(2).map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
+        if (tail2Skels.size < 2) return emptyList()
 
-        if (tail2WordSkels.size < 2 || tail2Skel.length < 3) return emptyList()
-
-        // Check if words right before tail2/tail3 match the ending of the currently displayed pangti
-        var finishedPreviousLine = false
-        if (activeIdx in mainAnchorShabad.lines.indices && allWords.size >= 4) {
-            val preTailWords = allWords.dropLast(2).takeLast(3)
-            val preTailSkel = toPhoneticSkeleton(preTailWords.joinToString(" "))
-            if (preTailSkel.length >= 3) {
-                val endScore = max(
-                    slidingSimilarity(preTailSkel, lockedEndGurmukhi2[activeIdx]),
-                    if (lockedEndRoman2[activeIdx].isNotEmpty()) slidingSimilarity(preTailSkel, lockedEndRoman2[activeIdx]) else 0f
-                )
-                if (endScore >= 0.65f) {
-                    finishedPreviousLine = true
-                }
-            }
-        }
-
-        val localMatches = ArrayList<VoiceMatchResult>(6)
+        val results = ArrayList<VoiceMatchResult>(6)
 
         for (i in windowStart..windowEnd) {
             val candidate = mainAnchorShabad.lines[i]
             if (candidate.id == activeDisplayedLineId) continue
 
-            val hasDuplicateOpening2 = hasTwinOpening2InWindow(i, windowStart, windowEnd)
+            val (gCount3, gScore3) = scoreOpeningWithSkipTolerance(tail3Skels, lockedOpenGurmukhiWords[i])
+            val (rCount3, rScore3) = if (lockedOpenRomanWords[i].isNotEmpty()) {
+                scoreOpeningWithSkipTolerance(tail3Skels, lockedOpenRomanWords[i])
+            } else 0 to 0f
 
-            val rawScore: Float = if (hasDuplicateOpening2) {
-                // Twin opening 2 words exist in this Shabad -> require 3 spoken words & 3 matched words
-                if (tail3WordSkels.size < 3 || tail3Skel.length < 5) {
-                    0f
-                } else {
-                    val (gMatched, gThird) = countOrderedOpeningWordMatches(tail3WordSkels, lockedOpenGurmukhiWords[i])
-                    val (rMatched, rThird) = if (lockedOpenRomanWords[i].isNotEmpty()) {
-                        countOrderedOpeningWordMatches(tail3WordSkels, lockedOpenRomanWords[i])
-                    } else {
-                        0 to false
-                    }
-                    val passesWordGate = (gMatched >= 3 && gThird) || (rMatched >= 3 && rThird)
-                    if (!passesWordGate) {
-                        0f
-                    } else {
-                        max(
-                            prefixAlignedSimilarity(tail3Skel, lockedOpenGurmukhi3[i]),
-                            if (lockedOpenRoman3[i].isNotEmpty()) prefixAlignedSimilarity(tail3Skel, lockedOpenRoman3[i]) else 0f
-                        )
-                    }
-                }
-            } else {
-                // Opening 2 words are unique in ±12 -> require at least 2 individually matched words
-                val (gMatched2, _) = countOrderedOpeningWordMatches(tail2WordSkels, lockedOpenGurmukhiWords[i])
-                val (rMatched2, _) = if (lockedOpenRomanWords[i].isNotEmpty()) {
-                    countOrderedOpeningWordMatches(tail2WordSkels, lockedOpenRomanWords[i])
-                } else {
-                    0 to false
-                }
-                val (gMatched3, _) = if (tail3WordSkels.size >= 3) {
-                    countOrderedOpeningWordMatches(tail3WordSkels, lockedOpenGurmukhiWords[i])
-                } else {
-                    0 to false
-                }
-                val (rMatched3, _) = if (tail3WordSkels.size >= 3 && lockedOpenRomanWords[i].isNotEmpty()) {
-                    countOrderedOpeningWordMatches(tail3WordSkels, lockedOpenRomanWords[i])
-                } else {
-                    0 to false
-                }
+            val (gCount2, gScore2) = scoreOpeningWithSkipTolerance(tail2Skels, lockedOpenGurmukhiWords[i])
+            val (rCount2, rScore2) = if (lockedOpenRomanWords[i].isNotEmpty()) {
+                scoreOpeningWithSkipTolerance(tail2Skels, lockedOpenRomanWords[i])
+            } else 0 to 0f
 
-                val passesWordGate = gMatched2 >= 2 || rMatched2 >= 2 || gMatched3 >= 2 || rMatched3 >= 2
-                if (!passesWordGate) {
-                    0f
-                } else {
-                    val score2 = max(
-                        prefixAlignedSimilarity(tail2Skel, lockedOpenGurmukhi2[i]),
-                        if (lockedOpenRoman2[i].isNotEmpty()) prefixAlignedSimilarity(tail2Skel, lockedOpenRoman2[i]) else 0f
-                    )
-                    val score3 = if (tail3WordSkels.size >= 3) {
-                        max(
-                            prefixAlignedSimilarity(tail3Skel, lockedOpenGurmukhi3[i]),
-                            if (lockedOpenRoman3[i].isNotEmpty()) prefixAlignedSimilarity(tail3Skel, lockedOpenRoman3[i]) else 0f
-                        )
-                    } else {
-                        0f
-                    }
-                    max(score2, score3)
-                }
-            }
+            val bestMatchedWords = max(max(gCount3, rCount3), max(gCount2, rCount2))
+            if (bestMatchedWords < 2) continue
 
-            if (rawScore >= 0.65f) {
-                var priorityBoost = 0f
-                if (i == anchorIdx + 1) priorityBoost += 0.045f
-                else if (i == anchorIdx + 2) priorityBoost += 0.025f
-                if (lockedIsRahao[i]) priorityBoost += 0.025f
-                if (finishedPreviousLine && (i == activeIdx + 1 || lockedIsRahao[i])) {
-                    priorityBoost += 0.03f
-                }
+            val bestWordScore = max(max(gScore3, rScore3), max(gScore2, rScore2))
 
-                localMatches.add(
+            // Cross-check prefix skeleton similarity for stability
+            val tailSkel = if (tail3Skels.size >= 3) tail3Skels.joinToString("") else tail2Skels.joinToString("")
+            val prefixScore = max(
+                prefixAlignedSimilarity(tailSkel, lockedOpenGurmukhi4[i]),
+                if (lockedOpenRoman4[i].isNotEmpty()) prefixAlignedSimilarity(tailSkel, lockedOpenRoman4[i]) else 0f
+            )
+
+            val finalScore = max(bestWordScore, prefixScore)
+            if (finalScore >= 0.60f) {
+                val forwardBoost = if (i == anchorIdx + 1) 0.03f else if (i == anchorIdx + 2) 0.015f else 0f
+                results.add(
                     VoiceMatchResult(
                         pangti = candidate,
-                        confidence = (rawScore + priorityBoost).coerceAtMost(1.0f),
+                        confidence = (finalScore + forwardBoost).coerceAtMost(1.0f),
+                        matchedWords = bestMatchedWords,
                         isLocalWindowMatch = true
                     )
                 )
             }
         }
 
-        return localMatches.sortedByDescending { it.confidence }.take(topK)
+        return results.sortedWith(
+            compareByDescending<VoiceMatchResult> { it.matchedWords }.thenByDescending { it.confidence }
+        ).take(topK)
     }
 
     /**
-     * Checks if another pangti in [windowStart..windowEnd] shares >= 75% similarity
-     * on the first 2 words (common in Shabads with repeated opening words).
-     */
-    private fun hasTwinOpening2InWindow(targetIdx: Int, windowStart: Int, windowEnd: Int): Boolean {
-        val targetG2 = lockedOpenGurmukhi2[targetIdx]
-        if (targetG2.length < 2) return false
-        for (j in windowStart..windowEnd) {
-            if (j == targetIdx) continue
-            val otherG2 = lockedOpenGurmukhi2[j]
-            if (otherG2.isNotEmpty() && normalizedLevenshtein(targetG2, otherG2) >= 0.75f) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /**
-     * Indexed Global Shabad Discovery (< 2ms on background thread):
-     * Matches 6–12 spoken words across 2–3 consecutive pangtis across all Banis.
-     * Requires at least 3 individually matched words (or 2 long distinctive words with skeleton >= 4)
-     * AND >= minScore overall sequence similarity.
+     * FAST GLOBAL SHABAD LOCK (< 2 ms via bigram index):
+     * Initially matches 5–6 words across all Banis. Locks when >= 60–70% (default 0.65f)
+     * and at least 3 spoken words match in the 3-pangti block.
      */
     @Synchronized
     fun matchGlobalShabad(
         spokenText: String,
         corpus: List<Pangti>,
-        minScore: Float = 0.68f,
+        minScore: Float = 0.65f,
         topK: Int = 5
     ): List<VoiceMatchResult> {
         ensureCache(corpus)
@@ -428,30 +332,25 @@ object VoiceShabadMatcher {
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
 
-        if (allWords.size < 6) return emptyList()
+        if (allWords.size < 5) return emptyList()
 
-        val discoveryWords = allWords.takeLast(12)
+        val discoveryWords = allWords.takeLast(8)
         val discoveryWordSkels = discoveryWords.map { toPhoneticSkeleton(it) }.filter { it.isNotEmpty() }
         val querySkeleton = discoveryWordSkels.joinToString("")
-        if (discoveryWordSkels.size < 3 || querySkeleton.length < 8) return emptyList()
+        if (discoveryWordSkels.size < 3 || querySkeleton.length < 7) return emptyList()
 
-        val latestTailSkeleton = toPhoneticSkeleton(discoveryWords.takeLast(4).joinToString(" "))
-
+        val latestTailSkeleton = toPhoneticSkeleton(discoveryWords.takeLast(3).joinToString(" "))
         val queryBigrams = extractUniqueQueryBigrams(querySkeleton)
         if (queryBigrams.isEmpty()) return emptyList()
 
         val counts = reusableHitCounts
         counts.fill(0)
-
         for (bg in queryBigrams) {
             val posting = bigramPostings[bg]
-            for (idx in posting) {
-                counts[idx]++
-            }
+            for (idx in posting) counts[idx]++
         }
 
-        val minSharedBigrams = max(2, (queryBigrams.size * 0.40f).toInt())
-
+        val minSharedBigrams = max(2, (queryBigrams.size * 0.35f).toInt())
         val topIndices = IntArray(40) { -1 }
         val topHits = IntArray(40) { 0 }
         var minTopHit = 0
@@ -459,14 +358,14 @@ object VoiceShabadMatcher {
         for (i in counts.indices) {
             val h = counts[i]
             if (h >= minSharedBigrams && h > minTopHit) {
-                var insertPos = 39
-                while (insertPos > 0 && topHits[insertPos - 1] < h) {
-                    topHits[insertPos] = topHits[insertPos - 1]
-                    topIndices[insertPos] = topIndices[insertPos - 1]
-                    insertPos--
+                var pos = 39
+                while (pos > 0 && topHits[pos - 1] < h) {
+                    topHits[pos] = topHits[pos - 1]
+                    topIndices[pos] = topIndices[pos - 1]
+                    pos--
                 }
-                topHits[insertPos] = h
-                topIndices[insertPos] = i
+                topHits[pos] = h
+                topIndices[pos] = i
                 minTopHit = topHits[39]
             }
         }
@@ -477,19 +376,10 @@ object VoiceShabadMatcher {
             if (i < 0) break
 
             val end = min(corpus.lastIndex, i + 2)
-
-            // Word-level gate: require >= 3 matched words in the 3-pangti block
-            // (or >= 2 matched long distinctive words with skeleton length >= 4)
             val gWordMatches = countBlockWordMatches(discoveryWordSkels, i, end, gurmukhiWordSkelsCache)
             val rWordMatches = countBlockWordMatches(discoveryWordSkels, i, end, romanWordSkelsCache)
             val maxWordMatches = max(gWordMatches, rWordMatches)
-            if (maxWordMatches < 2) continue
-            if (maxWordMatches == 2) {
-                val longSpokenSkels = discoveryWordSkels.filter { it.length >= 4 }
-                val gLongMatches = countBlockWordMatches(longSpokenSkels, i, end, gurmukhiWordSkelsCache)
-                val rLongMatches = countBlockWordMatches(longSpokenSkels, i, end, romanWordSkelsCache)
-                if (max(gLongMatches, rLongMatches) < 2) continue
-            }
+            if (maxWordMatches < 3) continue
 
             val blockScore = max(
                 slidingSimilarity(querySkeleton, gurmukhiMultiLineCache[i]),
@@ -513,6 +403,7 @@ object VoiceShabadMatcher {
                     VoiceMatchResult(
                         pangti = corpus[bestLineIdx],
                         confidence = blockScore,
+                        matchedWords = maxWordMatches,
                         isLocalWindowMatch = false
                     )
                 )
@@ -521,7 +412,7 @@ object VoiceShabadMatcher {
 
         return blockMatches
             .distinctBy { it.pangti.id }
-            .sortedByDescending { it.confidence }
+            .sortedWith(compareByDescending<VoiceMatchResult> { it.matchedWords }.thenByDescending { it.confidence })
             .take(topK)
     }
 
@@ -529,17 +420,14 @@ object VoiceShabadMatcher {
         if (spoken.isEmpty() || candidateStart.isEmpty()) return 0f
         if (candidateStart.startsWith(spoken) && spoken.length >= 3) return 0.98f
         if (spoken.startsWith(candidateStart) && candidateStart.length >= 3) return 0.92f
-
         val compareLen = min(candidateStart.length, spoken.length + 2)
-        val prefixSlice = candidateStart.substring(0, compareLen)
-        return normalizedLevenshtein(spoken, prefixSlice)
+        return normalizedLevenshtein(spoken, candidateStart.substring(0, compareLen))
     }
 
     fun toPhoneticSkeleton(input: String): String {
         val sb = StringBuilder(input.length / 2)
         var prevChar = '\u0000'
         var prevTwo = ""
-
         for (rawCh in input.lowercase()) {
             val mapped = when (rawCh) {
                 'ਸ', 'ਸ਼' -> 's'
@@ -579,12 +467,8 @@ object VoiceShabadMatcher {
         if (query.isEmpty() || target.isEmpty()) return 0f
         if (target.contains(query)) return 0.96f
         if (query.contains(target) && target.length >= 6) return 0.90f
-
         val qLen = query.length
-        if (target.length <= qLen + 3) {
-            return normalizedLevenshtein(query, target)
-        }
-
+        if (target.length <= qLen + 3) return normalizedLevenshtein(query, target)
         var best = 0f
         val step = max(1, qLen / 3)
         var i = 0
